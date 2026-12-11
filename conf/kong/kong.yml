@@ -1,0 +1,72 @@
+# Kong DB-less. Upstream "data-api:8080" là alias mạng mà service fastapi đăng ký (không trỏ thẳng tên container).
+#
+# Chuỗi timeout (tài liệu PoC): client 65s > gateway 62s > API 60s > StarRocks query_timeout 55s.
+_format_version: "3.0"
+_transform: true
+
+services:
+  - name: data-api
+    url: http://data-api:8080
+    connect_timeout: 5000
+    read_timeout: 62000
+    write_timeout: 62000
+    retries: 0
+    routes:
+      - name: data-api
+        paths: ["/"]
+        strip_path: false
+        protocols: [http]
+      # Không mở ra ngoài: trạng thái nạp API của FastAPI (/_apis)
+      - name: block-internal
+        paths: ["/_apis"]
+        strip_path: false
+        protocols: [http]
+        plugins:
+          - name: request-termination
+            config:
+              status_code: 404
+              message: Not found
+
+plugins:
+  # Bắt buộc có API key: header "apikey: <key>"
+  - name: key-auth
+    service: data-api
+    config:
+      key_names: [apikey]
+      hide_credentials: true
+  # Mặc định cho mọi client; consumer có cấu hình riêng thì ghi đè
+  - name: rate-limiting
+    service: data-api
+    config:
+      second: 200
+      policy: local
+      limit_by: consumer
+  - name: correlation-id
+    config:
+      header_name: X-Request-ID
+      generator: uuid
+      echo_downstream: true
+
+consumers:
+  - username: client-bi
+    keyauth_credentials:
+      - key: bi-local-key
+  # Client đo tải: giới hạn rất cao để không bị 429 làm sai số liệu
+  - username: client-loadtest
+    keyauth_credentials:
+      - key: loadtest-local-key
+    plugins:
+      - name: rate-limiting
+        config:
+          second: 100000
+          policy: local
+  # Client bị giới hạn thấp để kiểm 429
+  - username: client-limited
+    keyauth_credentials:
+      - key: limited-local-key
+    plugins:
+      - name: rate-limiting
+        config:
+          second: 2
+          minute: 20
+          policy: local

@@ -1,0 +1,63 @@
+diff -ru a/src/app/consumer/user/form/form.component.html b/src/app/consumer/user/form/form.component.html
+--- a/src/app/consumer/user/form/form.component.html
++++ b/src/app/consumer/user/form/form.component.html
+@@ -25,7 +25,7 @@
+   <div class="mb-3 row">
+     <label for="role" class="col-lg-2 col-form-label fw-bold">Role</label>
+     <div class="col-lg-10">
+-      <fusio-form-autocomplete name="role" [service]="role" [data]="entity().roleId" (dataChangeId)="set(entity, 'roleId', $event)" [disabled]="mode === 3">
++      <fusio-form-autocomplete name="role" [service]="role" [data]="entity().roleId" (dataChangeId)="changeRole($event)" [disabled]="mode === 3">
+         <button class="btn btn-outline-secondary" type="button" [ngbPopover]="roleHelp"><i class="bi bi-question"></i></button>
+         <ng-template #roleHelp>Role for this user</ng-template>
+       </fusio-form-autocomplete>
+@@ -64,6 +64,9 @@
+     </div>
+   }
+   @if (mode === 2) {
++    @if (roleScopesNotice()) {
++      <div class="alert alert-info" role="status">{{roleScopesNotice()}}</div>
++    }
+     <app-scope-categories [scopes]="entity().scopes" (dataChange)="set(entity, 'scopes', $event)"></app-scope-categories>
+   }
+   <app-form-buttons [mode]="mode" [loading]="loading()" (onCreate)="doCreate(entity)" (onUpdate)="doUpdate(entity)" (onDelete)="doDelete(entity)" (onBack)="doList()" (onHelp)="showHelp('consumer/user')"></app-form-buttons>
+diff -ru a/src/app/consumer/user/form/form.component.ts b/src/app/consumer/user/form/form.component.ts
+--- a/src/app/consumer/user/form/form.component.ts
++++ b/src/app/consumer/user/form/form.component.ts
+@@ -1,4 +1,4 @@
+-import {Component} from '@angular/core';
++import {Component, signal} from '@angular/core';
+ import {ErrorService, Form, FormAutocompleteComponent, HelpService, MessageComponent} from "ngx-fusio-sdk";
+ import {BackendUserCreate} from "fusio-sdk";
+ import {UserService} from "../../../services/user.service";
+@@ -46,4 +46,31 @@
+     this.help.showDialog(path);
+   }
+ 
++  /**
++   * PoC patch: Fusio lưu scope riêng cho từng user, đổi role không đổi scope. Khi sửa user (mode Update) và
++   * admin chọn role khác, tick sẵn đúng bộ scope của role mới để admin xem lại trước khi lưu.
++   * Tạo user mới thì không cần: server luôn chép scope của role khi tạo.
++   */
++  roleScopesNotice = signal<string|undefined>(undefined);
++
++  async changeRole(roleId: any) {
++    const previous = this.entity().roleId;
++    if (this.mode !== 2 || !roleId || roleId === previous || this.entity().id === undefined) {
++      this.set(this.entity, 'roleId', roleId);
++      return;
++    }
++
++    try {
++      const role = await this.role.get('' + roleId);
++      const scopes = [...(role.scopes || [])];
++      // object mới: Form.set() sửa tại chỗ nên Angular không thấy thay đổi -> ô scope không cập nhật
++      this.entity.update((entity) => ({...entity, roleId: roleId, scopes: scopes}));
++      this.roleScopesNotice.set('Scopes were replaced with the ' + scopes.length + ' scopes of role "' + role.name
++        + '". Review them, then save. The user has to log in again to get a token with the new scopes.');
++    } catch (error) {
++      this.set(this.entity, 'roleId', roleId);
++      this.roleScopesNotice.set('Could not load the scopes of the selected role, please select the scopes manually.');
++    }
++  }
++
+ }

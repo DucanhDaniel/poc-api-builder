@@ -1,0 +1,27 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "fusio.fullname" . }}-config
+  labels: {{- include "fusio.labels" . | nindent 4 }}
+data:
+  # Danh sách adapter được bật (đè provider.php của image). Xem values.yaml > adapters.
+  provider.php: |
+    <?php
+    return [
+    {{- range .Values.adapters }}
+        \{{ trimPrefix "\\" . }}::class,
+    {{- end }}
+    ];
+  container.php: |
+{{ .Files.Get "files/container.php" | indent 4 }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "fusio.fullname" . }}-scripts
+  labels: {{- include "fusio.labels" . | nindent 4 }}
+data:
+{{- range $name := list "init.sh" "init-locked.sh" "with-lock.php" "harden.php" "rates.php" "start-web.sh" "start-worker.sh" }}
+  {{ $name }}: |
+{{ $.Files.Get (printf "files/%s" $name) | indent 4 }}
+{{- end }}

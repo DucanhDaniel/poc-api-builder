@@ -1,0 +1,16 @@
+# Data API Platform: test v1
+# Soạn: an.nguyen; đăng: an.nguyen lúc 2026-12-08 02:27 UTC
+name: test
+path: /v1/kpi/test
+group: sdasdasd
+owner: sdsd
+summary: ăddwd
+description: sdsadasd
+timeout_sec: 60
+default_limit: 100
+max_limit: 1000
+cache_ttl_sec: 0
+response:
+  test: int
+sql: |
+  select (1 + 2 + 3) as test

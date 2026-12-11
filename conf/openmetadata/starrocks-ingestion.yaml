@@ -1,0 +1,39 @@
+# Ingest bảng Iceberg (qua StarRocks) vào OpenMetadata — Database Service loại StarRocks.
+#   docker compose run --rm --entrypoint "metadata ingest -c /config/starrocks-ingestion.yaml" om-ingest
+# Cần OM_SERVER_URL, OM_JWT_TOKEN như rest-ingestion.yaml; OM_READER_PASSWORD lấy từ .env.
+#
+# Connector StarRocks của OM không biết catalog: nó liệt kê bảng qua information_schema của catalog đang dùng
+# trong phiên. Vì vậy:
+#   - databaseSchema để trống (connector đưa nó vào URL; "telecom" -> lỗi Unknown database vì default_catalog không có)
+#   - init_command chuyển phiên sang iceberg_catalog ngay khi kết nối
+#   - lọc schema telecom để bỏ information_schema
+#   - user om_reader (starrocks/init/04-security.sql): cần thêm SELECT trên information_schema của catalog Iceberg
+source:
+  type: starrocks
+  serviceName: lakehouse_starrocks
+  serviceConnection:
+    config:
+      type: StarRocks
+      username: om_reader
+      password: ${OM_READER_PASSWORD}
+      hostPort: host.docker.internal:9030     # đi được từ cả mạng của stack lẫn mạng của OM có sẵn
+      databaseName: iceberg_catalog           # chỉ là tên database hiển thị trong OM
+      connectionArguments:
+        init_command: SET CATALOG iceberg_catalog
+  sourceConfig:
+    config:
+      type: DatabaseMetadata
+      schemaFilterPattern:
+        includes: ["^telecom$"]
+      includeViews: true
+      markDeletedTables: true
+sink:
+  type: metadata-rest
+  config: {}
+workflowConfig:
+  loggerLevel: INFO
+  openMetadataServerConfig:
+    hostPort: ${OM_SERVER_URL}
+    authProvider: openmetadata
+    securityConfig:
+      jwtToken: ${OM_JWT_TOKEN}

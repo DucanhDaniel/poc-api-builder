@@ -1,0 +1,28 @@
+# API 4 — thêm khi service đang chạy (không build, không restart): cơ cấu loại cuộc gọi theo tỉnh.
+name: call_type_mix
+path: /v1/kpi/call-type-mix
+group: bi_report
+owner: team-de-telecom
+tags: [PII.None]
+summary: Số cuộc gọi và thời lượng theo loại cuộc gọi, theo tỉnh
+default_limit: 200
+max_limit: 1000
+date_range: [from_date, to_date]
+max_date_range_days: 31
+cache_ttl_sec: 600
+params:
+  from_date: {type: date, required: true}
+  to_date:   {type: date, required: true}
+  province:  {type: str, max_length: 64, description: "Lọc theo tỉnh, bỏ trống = tất cả"}
+response:
+  province: str
+  call_type: str
+  total_calls: int
+  total_duration_sec: int
+sql: |
+  SELECT province, call_type, COUNT(*) AS total_calls, SUM(duration_sec) AS total_duration_sec
+  FROM iceberg_catalog.telecom.cdr_detail
+  WHERE call_date BETWEEN :from_date AND :to_date
+    AND (:province IS NULL OR province = :province)
+  GROUP BY province, call_type
+  ORDER BY province, call_type

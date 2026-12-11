@@ -1,0 +1,50 @@
+{{- if .Values.worker.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "fusio.fullname" . }}-worker
+  labels: {{- include "fusio.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+spec:
+  replicas: 1
+  # Recreate: rollout không bao giờ có 2 worker cùng lúc (2 cron = cronjob chạy 2 lần)
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: {{- include "fusio.selector" . | nindent 6 }}
+      app.kubernetes.io/component: worker
+  template:
+    metadata:
+      labels: {{- include "fusio.selector" . | nindent 8 }}
+        app.kubernetes.io/component: worker
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      {{- include "fusio.hostAliases" . | nindent 6 }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      initContainers:
+        # chờ pod web migrate xong (cùng khoá), không tự migrate: worker chạy trên schema đúng phiên bản
+        - name: wait-schema
+          image: {{ include "fusio.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/bin/bash", "-c", "cd /var/www/html/fusio && php bin/fusio system:wait_for && until php bin/fusio migrations:up-to-date >/dev/null 2>&1; do echo 'cho schema...'; sleep 5; done"]
+          env: {{- include "fusio.env" . | nindent 12 }}
+          volumeMounts: {{- include "fusio.volumeMounts" . | nindent 12 }}
+      containers:
+        - name: worker
+          image: {{ include "fusio.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/opt/fusio-k8s/start-worker.sh"]
+          env: {{- include "fusio.env" . | nindent 12 }}
+          resources: {{- toYaml .Values.worker.resources | nindent 12 }}
+          volumeMounts: {{- include "fusio.volumeMounts" . | nindent 12 }}
+      terminationGracePeriodSeconds: 60
+      volumes: {{- include "fusio.volumes" . | nindent 8 }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

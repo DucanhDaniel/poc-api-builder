@@ -1,0 +1,32 @@
+# Data API Platform: province_summary v1
+# Soạn: binh.tran; duyệt: an.nguyen; đăng: 2026-12-08 01:27 UTC
+# ok
+name: province_summary
+path: /v1/kpi/province-summary
+group: bi_report
+owner: team-de-telecom
+summary: Tổng cuộc gọi theo tỉnh trong khoảng ngày
+timeout_sec: 30
+default_limit: 100
+max_limit: 1000
+date_range:
+- from_date
+- to_date
+max_date_range_days: 31
+cache_ttl_sec: 600
+params:
+  to_date:
+    type: date
+    required: true
+  from_date:
+    type: date
+    required: true
+response:
+  calls: int
+  province: str
+  duration_sec: int
+sql: |
+  SELECT province, SUM(total_calls) AS calls, SUM(total_duration_sec) AS duration_sec
+  FROM iceberg_catalog.telecom.cdr_daily
+  WHERE call_date BETWEEN :from_date AND :to_date
+  GROUP BY province ORDER BY calls DESC

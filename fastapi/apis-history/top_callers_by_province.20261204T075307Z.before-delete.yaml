@@ -1,0 +1,35 @@
+# Tạo/sửa qua trang quản trị: admin, 2026-12-04 07:53 UTC
+name: top_callers_by_province
+path: /v1/cdr/top-callers
+group: analytics
+owner: team-bi
+summary: Thuê bao gọi nhiều nhất trong tỉnh
+timeout_sec: 60
+default_limit: 20
+max_limit: 300
+date_range:
+- from_date
+- to_date
+max_date_range_days: 31
+cache_ttl_sec: 600
+params:
+  from_date:
+    type: date
+    required: true
+  to_date:
+    type: date
+    required: true
+  province:
+    type: str
+    required: true
+response:
+  caller_msisdn: str
+  total_calls: int
+  longest_call_sec: int
+sql: |
+  SELECT caller_msisdn, COUNT(*) AS total_calls, MAX(duration_sec) AS longest_call_sec
+  FROM iceberg_catalog.telecom.cdr_detail
+  WHERE call_date BETWEEN :from_date AND :to_date
+    AND province = :province
+  GROUP BY caller_msisdn
+  ORDER BY total_calls DESC

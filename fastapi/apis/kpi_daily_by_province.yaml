@@ -1,0 +1,29 @@
+# API 1 — tra cứu tổng hợp nhỏ: 2 tham số ngày + 1 tham số tùy chọn
+name: kpi_daily_by_province        # = operation_id, cố định
+path: /v1/kpi/daily-by-province
+group: bi_report                    # = tag OpenAPI = API Collection trong OpenMetadata
+owner: team-de-telecom
+tags: [PII.None]
+summary: Số cuộc gọi theo tỉnh theo ngày
+timeout_sec: 30
+default_limit: 1000
+max_limit: 10000
+date_range: [from_date, to_date]
+max_date_range_days: 31
+cache_ttl_sec: 3600
+params:
+  from_date: {type: date, required: true, description: Ngày bắt đầu (bao gồm)}
+  to_date:   {type: date, required: true, description: Ngày kết thúc (bao gồm)}
+  province:  {type: str, max_length: 64, description: "Lọc theo tỉnh, bỏ trống = tất cả"}
+  snapshot_id: {type: int, ge: 1, description: "Snapshot Iceberg để đọc (time travel), bỏ trống = mới nhất"}
+response:
+  call_date: date
+  province: str
+  total_calls: int
+  total_duration_sec: int
+sql: |
+  SELECT call_date, province, total_calls, total_duration_sec
+  FROM iceberg_catalog.telecom.cdr_daily {snapshot_clause}
+  WHERE call_date BETWEEN :from_date AND :to_date
+    AND (:province IS NULL OR province = :province)
+  ORDER BY call_date, province

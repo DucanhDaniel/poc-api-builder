@@ -1,0 +1,33 @@
+# API 3 — truy vấn nặng có chủ đích: khoảng ngày rộng, GROUP BY trên bảng chi tiết.
+# Dùng để kiểm chuỗi timeout: hạ timeout_sec (vd 6 -> StarRocks query_timeout = 1s) hoặc tăng SEED_ROWS.
+name: caller_usage
+path: /v1/cdr/caller-usage
+group: analytics
+owner: team-de-telecom
+tags: [PII.Sensitive]
+summary: Tổng sử dụng theo thuê bao trong khoảng ngày
+timeout_sec: 60
+default_limit: 100
+max_limit: 1000
+date_range: [from_date, to_date]
+max_date_range_days: 366
+cache_ttl_sec: 600
+params:
+  from_date: {type: date, required: true}
+  to_date:   {type: date, required: true}
+  min_calls: {type: int, default: 1, ge: 1, description: Chỉ lấy thuê bao có số cuộc gọi ≥ giá trị này}
+response:
+  caller_msisdn: str
+  total_calls: int
+  total_duration_sec: int
+  active_days: int
+sql: |
+  SELECT caller_msisdn,
+         COUNT(*)                  AS total_calls,
+         SUM(duration_sec)         AS total_duration_sec,
+         COUNT(DISTINCT call_date) AS active_days
+  FROM iceberg_catalog.telecom.cdr_detail
+  WHERE call_date BETWEEN :from_date AND :to_date
+  GROUP BY caller_msisdn
+  HAVING COUNT(*) >= :min_calls
+  ORDER BY total_calls DESC, caller_msisdn

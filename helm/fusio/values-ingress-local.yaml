@@ -1,0 +1,13 @@
+# Phủ thêm lên values-local.yaml: mở Fusio qua ingress-nginx bằng HTTPS, cert do CA nội bộ của PoC ký
+# (cùng CA với netserve trong compose -> máy đã import tls/ca.crt thì trình duyệt tin luôn).
+#   minikube addons enable ingress
+#   kubectl -n fusio create secret tls fusio-tls --cert=fusio.poc.internal.crt --key=fusio.poc.internal.key
+#   helm upgrade --install fusio helm/fusio -n fusio \
+#     -f helm/fusio/values-local.yaml -f helm/fusio/values-ingress-local.yaml
+# Lên thật: đổi host/publicUrl sang tên IT cấp, secret chứa cert IT cấp (hoặc annotation của cert-manager).
+publicUrl: https://fusio.poc.internal   # phải trùng host: giao diện backend gọi API theo URL này
+ingress:
+  enabled: true
+  className: nginx
+  host: fusio.poc.internal
+  tlsSecretName: fusio-tls

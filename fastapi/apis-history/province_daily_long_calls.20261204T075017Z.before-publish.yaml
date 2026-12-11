@@ -1,0 +1,41 @@
+# Tạo/sửa qua trang quản trị: e2e, 2026-12-04 07:49 UTC
+# Ghi chú: test trọn vòng
+name: province_daily_long_calls
+path: /v1/kpi/province-daily-long-calls
+group: bi_report
+owner: team-bi
+tags:
+- kpi
+summary: Cuộc gọi theo tỉnh theo ngày, lọc theo thời lượng tối thiểu
+timeout_sec: 30
+default_limit: 100
+max_limit: 2000
+date_range:
+- from_date
+- to_date
+max_date_range_days: 31
+cache_ttl_sec: 300
+params:
+  from_date:
+    type: date
+    required: true
+  to_date:
+    type: date
+    required: true
+  min_duration:
+    type: int
+    ge: 0
+    le: 86400
+    description: Chỉ đếm cuộc gọi dài từ N giây
+response:
+  province: str
+  call_date: date
+  total_calls: int
+  total_duration_sec: int
+sql: |
+  SELECT province, call_date, COUNT(*) AS total_calls, SUM(duration_sec) AS total_duration_sec
+  FROM iceberg_catalog.telecom.cdr_detail
+  WHERE call_date BETWEEN :from_date AND :to_date
+    AND (:min_duration IS NULL OR duration_sec >= :min_duration)
+  GROUP BY province, call_date
+  ORDER BY province, call_date

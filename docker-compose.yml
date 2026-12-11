@@ -1,0 +1,958 @@
+# PoC lớp Data API trên Lakehouse — FastAPI · Fusio · Data API Platform
+# (DAB và WSO2 MI đã thử ngày 04/12/2026 và gỡ khỏi stack ngày 08/12/2026; kết quả so sánh ở README.)
+#
+#   client ──► Kong gateway ──► Data API (fastapi) ──► StarRocks ──► Iceberg (HMS + HDFS)
+#                                     │                      ▲
+#                                     └── Redis (cache)      └── OpenMetadata (profile openmetadata)
+#
+# Hạ tầng luôn chạy. Data API (profile fastapi) đăng ký alias mạng "data-api:8080": gateway, k6, om-ingest chỉ trỏ
+# vào alias này, không trỏ thẳng tên service.
+#
+#   docker compose up -d --build              # profile lấy từ COMPOSE_PROFILES trong .env
+#
+# Profile phụ: openmetadata (OM server + MySQL + Elasticsearch, ~3 GB RAM), loadtest (k6), om-ingest (CLI ingestion),
+# sso (OpenLDAP + Keycloak: đăng nhập tập trung bằng tài khoản LDAP), netserve (proxy HTTPS + CA nội bộ +
+# hệ thống giả lập bao-cao-x gọi API từ mạng khác).
+
+name: poc-data-api
+
+networks:
+  poc-net:
+    name: poc-data-api-net
+    driver: bridge
+  # Mạng của "hệ thống khác" (profile netserve): chỉ có proxy netserve và container bao-cao-x.
+  # Từ đây không thấy fusio, MySQL, Keycloak, StarRocks -> giống firewall chỉ mở 443/8443 tới netserve.
+  partner-net:
+    name: poc-partner-net
+    driver: bridge
+
+volumes:
+  hadoop_namenode:
+  hadoop_datanode:
+  metastore_db_data:
+  starrocks_fe_meta:
+  starrocks_be_storage:
+  om_mysql_data:
+  om_es_data:
+  fusio_mysql:       # metadata của Fusio (operation, action, connection, user)
+  ldap_data:         # cấu hình cn=config + dữ liệu OpenLDAP (xóa volume = nạp lại dữ liệu mẫu)
+  keycloak_db:       # Postgres của Keycloak (realm, client, user đã import từ LDAP, session)
+  pki:               # CA riêng + cert netserve; khóa riêng chỉ nằm ở đây (ca.crt chép ra ./tls/ca.crt)
+  dap_db:            # Postgres của Data API Platform: API + phiên bản, hệ thống kết nối, audit, usage
+  dap_redis:         # chính sách truy cập + bộ đếm hạn mức (AOF, không bao giờ evict)
+
+x-data-api: &data-api
+  restart: unless-stopped
+  depends_on:
+    starrocks-init:
+      condition: service_completed_successfully
+    redis:
+      condition: service_healthy
+  ports:
+    - "127.0.0.1:${API_PORT:-8080}:8080"   # gọi thẳng API (bỏ qua gateway) để so độ trễ
+  networks:
+    poc-net:
+      aliases:
+        - data-api
+
+services:
+  # ==========================================
+  # 1. STORAGE: HDFS (NameNode & DataNode)
+  # ==========================================
+  namenode:
+    image: bde2020/hadoop-namenode:2.0.0-hadoop3.2.1-java8
+    container_name: poc-namenode
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${HDFS_NAMENODE_UI_PORT:-9870}:9870"   # NameNode Web UI
+    environment:
+      CLUSTER_NAME: lakehouse
+      CORE_CONF_fs_defaultFS: hdfs://namenode:8020
+      HDFS_CONF_dfs_replication: "1"
+      HDFS_CONF_dfs_permissions_enabled: "false"
+      HDFS_CONF_dfs_namenode_datanode_registration_ip___hostname___check: "false"
+    volumes:
+      - hadoop_namenode:/hadoop/dfs/name
+    networks:
+      poc-net:
+        aliases: [namenode]
+
+  datanode:
+    image: bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8
+    container_name: poc-datanode
+    restart: unless-stopped
+    environment:
+      SERVICE_PRECONDITION: namenode:9870
+      CORE_CONF_fs_defaultFS: hdfs://namenode:8020
+      HDFS_CONF_dfs_replication: "1"
+      HDFS_CONF_dfs_permissions_enabled: "false"
+    volumes:
+      - hadoop_datanode:/hadoop/dfs/data
+    depends_on:
+      - namenode
+    networks:
+      poc-net:
+        aliases: [datanode]
+
+  # ==========================================
+  # 2. CATALOG: PostgreSQL + Hive Metastore (Iceberg catalog)
+  # ==========================================
+  postgres-metastore:
+    image: postgres:9.6-alpine
+    container_name: poc-postgres-metastore
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: metastore_db
+      POSTGRES_USER: hive
+      POSTGRES_PASSWORD: ${HIVE_METASTORE_DB_PASSWORD:?Thiếu HIVE_METASTORE_DB_PASSWORD trong .env}
+    volumes:
+      - metastore_db_data:/var/lib/postgresql/data
+    # -h 127.0.0.1: lúc khởi tạo volume lần đầu Postgres chạy tạm trên unix socket - chỉ healthy khi server thật lên.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U hive -d metastore_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    networks:
+      poc-net:
+        aliases: [postgres-metastore]
+
+  # Tạo schema HMS 1 lần. Image apache/hive có ENTRYPOINT riêng nên schematool chạy ở job tách biệt.
+  hive-metastore-init:
+    image: apache/hive:3.1.3
+    container_name: poc-hive-metastore-init
+    restart: "no"
+    depends_on:
+      postgres-metastore:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "/opt/hive-init/init-metastore-schema.sh"]
+    environment:
+      HIVE_METASTORE_DB_PASSWORD: ${HIVE_METASTORE_DB_PASSWORD:?Thiếu HIVE_METASTORE_DB_PASSWORD trong .env}
+    volumes:
+      - ./conf/hive/hive-site.xml:/opt/hive/conf/hive-site.xml:ro
+      - ./conf/hive/init-metastore-schema.sh:/opt/hive-init/init-metastore-schema.sh:ro
+    networks:
+      - poc-net
+
+  hive-metastore:
+    image: apache/hive:3.1.3
+    container_name: poc-hive-metastore
+    restart: unless-stopped
+    depends_on:
+      hive-metastore-init:
+        condition: service_completed_successfully
+      namenode:
+        condition: service_healthy
+    environment:
+      SERVICE_NAME: metastore
+      DB_DRIVER: postgres
+      IS_RESUME: "true"          # schema do hive-metastore-init tạo
+      HIVE_METASTORE_DB_PASSWORD: ${HIVE_METASTORE_DB_PASSWORD:?Thiếu HIVE_METASTORE_DB_PASSWORD trong .env}
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/127.0.0.1/9083' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+    ports:
+      - "127.0.0.1:${HIVE_METASTORE_PORT:-9083}:9083"
+    volumes:
+      - ./conf/hive/hive-site.xml:/opt/hive/conf/hive-site.xml:ro
+      - ./conf/hadoop/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
+      - ./conf/hadoop/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
+    networks:
+      poc-net:
+        aliases: [hive-metastore]
+
+  # ==========================================
+  # 3. QUERY ENGINE: StarRocks (Iceberg external catalog qua HMS)
+  # ==========================================
+  starrocks:
+    image: starrocks/allin1-ubuntu:${STARROCKS_VERSION:-3.4.8}
+    container_name: poc-starrocks
+    restart: unless-stopped
+    depends_on:
+      hive-metastore:
+        condition: service_healthy
+      datanode:
+        condition: service_started
+    ports:
+      - "127.0.0.1:${STARROCKS_QUERY_PORT:-9030}:9030"   # MySQL protocol
+      - "127.0.0.1:${STARROCKS_HTTP_PORT:-8030}:8030"    # FE web UI
+    volumes:
+      - starrocks_fe_meta:/data/deploy/starrocks/fe/meta
+      - starrocks_be_storage:/data/deploy/starrocks/be/storage
+    healthcheck:
+      test: ["CMD-SHELL", "mysql -uroot -h127.0.0.1 -P9030 -e 'SHOW BACKENDS\\G' | grep -q 'Alive: true'"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+    networks:
+      poc-net:
+        aliases: [starrocks]
+
+  # Chạy 1 lần mỗi lần up: Iceberg catalog/bảng, seed dữ liệu (chỉ khi bảng rỗng), view api_views, user api_reader.
+  starrocks-init:
+    image: starrocks/allin1-ubuntu:${STARROCKS_VERSION:-3.4.8}
+    container_name: poc-starrocks-init
+    restart: "no"
+    entrypoint: ["sh", "/init/run.sh"]
+    environment:
+      STARROCKS_HOST: starrocks
+      STARROCKS_PORT: "9030"
+      SEED_ROWS: ${SEED_ROWS:-1000000}
+      API_READER_PASSWORD: ${API_READER_PASSWORD:?Thiếu API_READER_PASSWORD trong .env}
+      OM_READER_PASSWORD: ${OM_READER_PASSWORD:?Thiếu OM_READER_PASSWORD trong .env}   # user om_reader cho OpenMetadata
+      DATA_VIEWER_PASSWORD: ${DATA_VIEWER_PASSWORD:?Thiếu DATA_VIEWER_PASSWORD trong .env}   # user data_viewer cho DBeaver
+    volumes:
+      - ./starrocks/init:/init:ro
+    depends_on:
+      starrocks:
+        condition: service_healthy
+    networks:
+      - poc-net
+
+  # ==========================================
+  # 4. CACHE: Redis
+  # ==========================================
+  redis:
+    image: redis:7.4-alpine
+    container_name: poc-redis
+    restart: unless-stopped
+    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      poc-net:
+        aliases: [redis]
+
+  # ==========================================
+  # 5. API GATEWAY: Kong (DB-less) — auth, rate limit, gzip, timeout 62s
+  # ==========================================
+  gateway:
+    image: kong:${KONG_VERSION:-3.9}
+    container_name: poc-gateway
+    restart: unless-stopped
+    environment:
+      KONG_DATABASE: "off"
+      KONG_DECLARATIVE_CONFIG: /kong/kong.yml
+      KONG_PROXY_LISTEN: 0.0.0.0:8000
+      KONG_ADMIN_LISTEN: 0.0.0.0:8001
+      KONG_PROXY_ACCESS_LOG: /dev/stdout
+      KONG_PROXY_ERROR_LOG: /dev/stderr
+      KONG_ADMIN_ERROR_LOG: /dev/stderr
+      KONG_NGINX_WORKER_PROCESSES: "2"   # mặc định = số CPU (12 worker, ~1.3 GB RAM)
+      # gzip ở gateway (API trả JSON/CSV thô)
+      KONG_NGINX_PROXY_GZIP: "on"
+      KONG_NGINX_PROXY_GZIP_TYPES: "application/json text/csv"
+      KONG_NGINX_PROXY_GZIP_MIN_LENGTH: "1024"
+      KONG_NGINX_PROXY_GZIP_PROXIED: "any"
+      KONG_NGINX_PROXY_GZIP_VARY: "on"
+      # Docker DNS: alias data-api phân giải lại khi container fastapi được tạo lại (đổi IP)
+      KONG_DNS_RESOLVER: 127.0.0.11
+      KONG_DNS_VALID_TTL: "5"
+    volumes:
+      - ./conf/kong/kong.yml:/kong/kong.yml:ro
+    ports:
+      - "127.0.0.1:${GATEWAY_PORT:-9080}:8000"        # client gọi qua đây
+      - "127.0.0.1:${GATEWAY_ADMIN_PORT:-9081}:8001"  # Kong admin API (chỉ đọc cấu hình)
+    healthcheck:
+      test: ["CMD", "kong", "health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      poc-net:
+        aliases: [gateway]
+
+  # ==========================================
+  # 6. DATA API — chọn 1 trong 3 (profile)
+  # ==========================================
+  fastapi:
+    <<: *data-api
+    profiles: ["fastapi"]
+    build: ./fastapi
+    image: poc-data-api/fastapi:local
+    container_name: poc-api-fastapi
+    environment:
+      STARROCKS_HOST: starrocks
+      STARROCKS_PORT: "9030"
+      STARROCKS_USER: api_reader
+      STARROCKS_PASSWORD: ${API_READER_PASSWORD:?Thiếu API_READER_PASSWORD trong .env}
+      STARROCKS_POOL_SIZE: "8"
+      STARROCKS_PREPARED: ${FASTAPI_PREPARED:-true}   # false = bind phía client (để so sánh)
+      STARROCKS_TIMEOUT_MARGIN_SEC: "5"               # query_timeout StarRocks = timeout_sec của API - 5
+      REDIS_URL: redis://redis:6379/0
+      CACHE_ENABLED: ${FASTAPI_CACHE_ENABLED:-true}   # false = tắt cache khi đo tải
+      API_DIR: /app/apis
+      API_RELOAD_INTERVAL_SEC: "5"   # mỗi worker quét apis/ 5s một lần: thêm/sửa/xóa YAML là có hiệu lực, không restart
+    volumes:
+      - ./fastapi/apis:/app/apis:ro   # trên k8s: ConfigMap mount cả thư mục (không dùng subPath)
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Trang quản trị: nhập SQL trên web -> phân tích, chạy thử, đăng thành file YAML trong fastapi/apis/.
+  # Service fastapi ở trên tự nạp file mới sau vài giây. Cùng image, chỉ khác lệnh chạy.
+  # Chỉ bind 127.0.0.1, không đi qua gateway, cần đăng nhập (admin / ADMIN_PASSWORD).
+  fastapi-admin:
+    profiles: ["fastapi"]
+    build: ./fastapi
+    image: poc-data-api/fastapi:local
+    container_name: poc-api-admin
+    restart: unless-stopped
+    command: ["uvicorn", "app.admin:app", "--host", "0.0.0.0", "--port", "8090"]
+    depends_on:
+      starrocks-init:
+        condition: service_completed_successfully
+      fastapi:
+        condition: service_started
+    environment:
+      STARROCKS_HOST: starrocks
+      STARROCKS_PORT: "9030"
+      STARROCKS_USER: api_reader          # cùng user chỉ-SELECT với Data API: chạy thử không làm được gì hơn API thật
+      STARROCKS_PASSWORD: ${API_READER_PASSWORD:?Thiếu API_READER_PASSWORD trong .env}
+      STARROCKS_POOL_SIZE: "2"
+      STARROCKS_PREPARED: ${FASTAPI_PREPARED:-true}
+      CACHE_ENABLED: "false"
+      API_STARTUP_LOAD: "false"
+      API_DIR: /app/apis
+      DRAFT_DIR: /app/drafts
+      HISTORY_DIR: /app/apis-history
+      DATA_API_URL: http://data-api:8080  # đọc /_apis để biết API đã lên sóng chưa
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Thiếu ADMIN_PASSWORD trong .env}
+    volumes:
+      - ./fastapi/apis:/app/apis                    # ghi được: đây là nơi duy nhất sửa bộ API
+      - ./fastapi/drafts:/app/drafts
+      - ./fastapi/apis-history:/app/apis-history    # bản trước mỗi lần đăng/gỡ
+    ports:
+      - "127.0.0.1:${API_ADMIN_PORT:-8090}:8090"    # UI: http://localhost:8090/
+    networks:
+      - poc-net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8090), 3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ==========================================
+  # Fusio (profile fusio): API management mã nguồn mở, tạo API từ SQL trên web UI.
+  # Chạy độc lập trên cổng riêng (không dùng alias data-api) để so song song với FastAPI.
+  # Mọi định nghĩa API nằm trong database của Fusio (fusio-mysql), không phải file.
+  # ==========================================
+  fusio-mysql:
+    profiles: ["fusio"]
+    image: mysql:8.4
+    container_name: poc-fusio-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_RANDOM_ROOT_PASSWORD: "1"
+      MYSQL_USER: fusio
+      MYSQL_PASSWORD: ${FUSIO_DB_PASSWORD:?Thiếu FUSIO_DB_PASSWORD trong .env}
+      MYSQL_DATABASE: fusio
+    # log-bin-trust-function-creators: cho user fusio (không SUPER) tạo trigger che token trong log (job fusio-harden)
+    command: ["--innodb-buffer-pool-size=64M", "--performance-schema=OFF", "--log-bin-trust-function-creators=ON"]
+    volumes:
+      - fusio_mysql:/var/lib/mysql
+    networks:
+      - poc-net
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -ufusio -p$$MYSQL_PASSWORD --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  fusio:
+    profiles: ["fusio"]
+    # fusio/fusio + giao diện backend đã vá (đổi role khi sửa user -> tick sẵn scope của role), xem fusio/Dockerfile
+    build:
+      context: ./fusio
+      args:
+        FUSIO_VERSION: ${FUSIO_VERSION:-7.2.1}
+    image: poc-fusio:${FUSIO_VERSION:-7.2.1}
+    container_name: poc-fusio
+    restart: unless-stopped
+    depends_on:
+      fusio-mysql:
+        condition: service_healthy
+      starrocks-init:
+        condition: service_completed_successfully
+    environment:
+      FUSIO_PROJECT_KEY: ${FUSIO_PROJECT_KEY:?Thiếu FUSIO_PROJECT_KEY trong .env}
+      FUSIO_ENV: prod
+      FUSIO_DEBUG: "false"
+      FUSIO_CONNECTION: pdo-mysql://fusio:${FUSIO_DB_PASSWORD}@fusio-mysql/fusio
+      FUSIO_BACKEND_USER: admin
+      FUSIO_BACKEND_EMAIL: admin@fusio.local
+      FUSIO_BACKEND_PW: ${FUSIO_BACKEND_PASSWORD:?Thiếu FUSIO_BACKEND_PASSWORD trong .env}
+      # URL mà người dùng/hệ thống khác thấy: Fusio sinh link token, OpenAPI, giao diện theo URL này.
+      # https://netserve (profile netserve) hoặc http://localhost:8070 nếu không chạy proxy (xem .env)
+      FUSIO_URL: ${FUSIO_PUBLIC_URL:-http://localhost:8070}
+      FUSIO_APPS_URL: ${FUSIO_PUBLIC_URL:-http://localhost:8070}/apps
+      # IP client cho firewall/rate limit lấy từ header proxy ghi đè (nguyên giá trị header, không tách chuỗi)
+      FUSIO_TRUSTED_IP_HEADER: X-Real-IP
+    ports:
+      - "127.0.0.1:${FUSIO_PORT:-8070}:80"     # chỉ để debug từ máy host; lối vào chính là https://netserve
+    volumes:
+      # Chỉ bật adapter SQL: các adapter khác cho người có quyền backend.action chạy lệnh/đọc file trên server
+      - ./conf/fusio/provider.php:/var/www/html/fusio/provider.php:ro
+    networks:
+      - poc-net
+
+  # ==========================================
+  # 7. METADATA: OpenMetadata (profile openmetadata)
+  # ==========================================
+  om-mysql:
+    profiles: ["openmetadata"]
+    image: docker.getcollate.io/openmetadata/db:${OM_VERSION:-2.0.2}
+    container_name: poc-om-mysql
+    restart: unless-stopped
+    command: "--sort_buffer_size=10M"
+    environment:
+      MYSQL_ROOT_PASSWORD: ${OM_MYSQL_ROOT_PASSWORD:?Thiếu OM_MYSQL_ROOT_PASSWORD trong .env}
+    volumes:
+      - om_mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysql --user=root --password=$$MYSQL_ROOT_PASSWORD --silent --execute 'use openmetadata_db'"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+    networks:
+      poc-net:
+        aliases: [om-mysql]
+
+  om-elasticsearch:
+    profiles: ["openmetadata"]
+    image: docker.elastic.co/elasticsearch/elasticsearch:${OM_ES_VERSION:-9.3.0}
+    container_name: poc-om-elasticsearch
+    restart: unless-stopped
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      cluster.routing.allocation.disk.threshold_enabled: "false"
+      ES_JAVA_OPTS: "-Xms768m -Xmx768m"
+    volumes:
+      - om_es_data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:9200/_cluster/health?pretty | grep -q '\"status\" : \"\\(green\\|yellow\\)\"'"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+    networks:
+      poc-net:
+        aliases: [om-elasticsearch]
+
+  om-migrate:
+    profiles: ["openmetadata"]
+    image: docker.getcollate.io/openmetadata/server:${OM_VERSION:-2.0.2}
+    container_name: poc-om-migrate
+    restart: "no"
+    command: "./bootstrap/openmetadata-ops.sh migrate"
+    environment: &om-env
+      DB_DRIVER_CLASS: com.mysql.cj.jdbc.Driver
+      DB_SCHEME: mysql
+      DB_HOST: om-mysql
+      DB_PORT: "3306"
+      OM_DATABASE: openmetadata_db
+      DB_USER: openmetadata_user
+      DB_USER_PASSWORD: openmetadata_password   # tạo sẵn trong image openmetadata/db
+      DB_PARAMS: "allowPublicKeyRetrieval=true&useSSL=false&serverTimezone=UTC"
+      SEARCH_TYPE: elasticsearch
+      ELASTICSEARCH_HOST: om-elasticsearch
+      ELASTICSEARCH_PORT: "9200"
+      ELASTICSEARCH_SCHEME: http
+      # Không dựng Airflow ingestion (tốn RAM); ingestion chạy bằng CLI qua service om-ingest
+      PIPELINE_SERVICE_CLIENT_ENABLED: "false"
+      OPENMETADATA_HEAP_OPTS: "-Xmx1G -Xms1G"
+    depends_on:
+      om-mysql:
+        condition: service_healthy
+      om-elasticsearch:
+        condition: service_healthy
+    networks:
+      - poc-net
+
+  om-server:
+    profiles: ["openmetadata"]
+    image: docker.getcollate.io/openmetadata/server:${OM_VERSION:-2.0.2}
+    container_name: poc-om-server
+    restart: unless-stopped
+    environment: *om-env
+    depends_on:
+      om-migrate:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:${OM_PORT:-8595}:8585"   # 8595 để không đụng OM khác đang dùng 8585
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:8586/healthcheck || curl -sf http://localhost:8586/healthcheck"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 60s
+    networks:
+      poc-net:
+        aliases: [om-server]
+
+  # Ingestion REST (OpenAPI của data-api) bằng CLI: docker compose run --rm om-ingest
+  # OM_SERVER_URL: OM của stack này (http://om-server:8585/api) hoặc OM có sẵn trên máy
+  # (http://host.docker.internal:8585/api).
+  om-ingest:
+    profiles: ["om-ingest"]
+    image: docker.getcollate.io/openmetadata/ingestion:${OM_VERSION:-2.0.2}
+    container_name: poc-om-ingest
+    restart: "no"
+    entrypoint: ["metadata", "ingest", "-c", "/config/rest-ingestion.yaml"]
+    environment:
+      OM_SERVER_URL: ${OM_SERVER_URL:-http://om-server:8585/api}
+      OM_JWT_TOKEN: ${OM_JWT_TOKEN:-}
+      OM_OPENAPI_URL: ${OM_OPENAPI_URL:-http://data-api:8080/openapi.json}
+      OM_SERVICE_NAME: ${OM_SERVICE_NAME:-lakehouse_data_api}
+      OM_READER_PASSWORD: ${OM_READER_PASSWORD:-}      # cho starrocks-ingestion.yaml
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./conf/openmetadata:/config:ro
+    networks:
+      - poc-net
+
+  # ==========================================
+  # 8. SSO (profile sso): OpenLDAP lưu danh tính, Keycloak đăng nhập + cấp token OIDC
+  #
+  #   trình duyệt ──► Keycloak :8180 (realm poc) ──bind kiểm mật khẩu──► OpenLDAP :1389 (dc=poc,dc=local)
+  #                        │ token OIDC
+  #                        ▼
+  #                  ứng dụng (Fusio: Identity OpenIDConnect, client "fusio")
+  # ==========================================
+  # Image tự build từ Alpine (OpenLDAP 2.6). Lần đầu nạp dữ liệu mẫu: 4 user, 3 group (groupOfNames, có memberOf),
+  # service account cn=svc-keycloak chỉ đọc. Không cho đọc ẩn danh: muốn search phải bind.
+  openldap:
+    profiles: ["sso"]
+    build:
+      context: ./ldap
+      args:
+        ALPINE_VERSION: ${ALPINE_VERSION:-3.25}
+    image: poc-data-api/openldap:local
+    container_name: poc-openldap
+    restart: unless-stopped
+    environment:
+      LDAP_BASE_DN: dc=poc,dc=local
+      LDAP_ADMIN_PASSWORD: ${LDAP_ADMIN_PASSWORD:?Thiếu LDAP_ADMIN_PASSWORD trong .env}
+      LDAP_KEYCLOAK_BIND_PASSWORD: ${LDAP_KEYCLOAK_BIND_PASSWORD:?Thiếu LDAP_KEYCLOAK_BIND_PASSWORD trong .env}
+      LDAP_USER_PASSWORD: ${LDAP_USER_PASSWORD:?Thiếu LDAP_USER_PASSWORD trong .env}   # chỉ dùng khi nạp lần đầu
+    volumes:
+      - ldap_data:/var/lib/openldap
+    # slapd cấp bộ nhớ theo giới hạn file descriptor; Docker Desktop mặc định ~1 triệu -> tốn RAM vô ích
+    ulimits:
+      nofile:
+        soft: 8192
+        hard: 8192
+    ports:
+      - "127.0.0.1:${LDAP_PORT:-1389}:389"   # ldapsearch / Apache Directory Studio từ máy host
+    healthcheck:
+      test: ["CMD-SHELL", "ldapwhoami -x -H ldap://127.0.0.1 -D cn=svc-keycloak,ou=services,$$LDAP_BASE_DN -w \"$$LDAP_KEYCLOAK_BIND_PASSWORD\" >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks:
+      poc-net:
+        aliases: [openldap]
+
+  keycloak-db:
+    profiles: ["sso"]
+    image: postgres:${KEYCLOAK_DB_VERSION:-18-alpine}
+    container_name: poc-keycloak-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: keycloak
+      POSTGRES_USER: keycloak
+      POSTGRES_PASSWORD: ${KEYCLOAK_DB_PASSWORD:?Thiếu KEYCLOAK_DB_PASSWORD trong .env}
+    volumes:
+      - keycloak_db:/var/lib/postgresql   # Postgres 18+: mount thư mục cha, PGDATA nằm ở /var/lib/postgresql/18/docker
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U keycloak -d keycloak"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    networks:
+      - poc-net
+
+  # Realm "poc" nạp từ conf/keycloak/realm-poc.json ở lần chạy đầu (realm đã có thì bỏ qua: sửa file JSON
+  # không tự áp dụng, phải xóa realm hoặc volume keycloak_db). ${...} trong file JSON lấy từ environment bên dưới.
+  keycloak:
+    profiles: ["sso"]
+    image: quay.io/keycloak/keycloak:${KEYCLOAK_VERSION:-26.8.2}
+    container_name: poc-keycloak
+    restart: unless-stopped
+    command: ["start", "--import-realm"]
+    depends_on:
+      keycloak-db:
+        condition: service_healthy
+      openldap:
+        condition: service_healthy
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://keycloak-db:5432/keycloak
+      KC_DB_USERNAME: keycloak
+      KC_DB_PASSWORD: ${KEYCLOAK_DB_PASSWORD:?Thiếu KEYCLOAK_DB_PASSWORD trong .env}
+      # Trình duyệt vào bằng URL công khai (https://netserve:8443 qua proxy TLS), còn container khác (Fusio đổi
+      # code lấy token, gọi userinfo) vào bằng keycloak:8080. Cố định URL công khai làm issuer, cho phép kênh
+      # nội bộ dùng URL của request.
+      KC_HOSTNAME: ${KEYCLOAK_PUBLIC_URL:-http://localhost:8180}
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+      KC_PROXY_HEADERS: xforwarded  # tin X-Forwarded-* của proxy netserve (biết request gốc là https)
+      KC_HTTP_ENABLED: "true"       # TLS kết thúc ở proxy; Keycloak chỉ nhận HTTP trong mạng Docker
+      KC_HEALTH_ENABLED: "true"     # /health/ready trên cổng quản trị 9000 (cho k8s probe)
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?Thiếu KEYCLOAK_ADMIN_PASSWORD trong .env}
+      JAVA_OPTS_KC_HEAP: "-Xms256m -Xmx768m"
+      # Biến dùng trong realm-poc.json
+      LDAP_KEYCLOAK_BIND_PASSWORD: ${LDAP_KEYCLOAK_BIND_PASSWORD:?Thiếu LDAP_KEYCLOAK_BIND_PASSWORD trong .env}
+      KEYCLOAK_FUSIO_CLIENT_SECRET: ${KEYCLOAK_FUSIO_CLIENT_SECRET:?Thiếu KEYCLOAK_FUSIO_CLIENT_SECRET trong .env}
+      KEYCLOAK_ETL_CLIENT_SECRET: ${KEYCLOAK_ETL_CLIENT_SECRET:?Thiếu KEYCLOAK_ETL_CLIENT_SECRET trong .env}
+      FUSIO_PUBLIC_URL: ${FUSIO_PUBLIC_URL:-http://localhost:8070}
+    volumes:
+      - ./conf/keycloak/realm-poc.json:/opt/keycloak/data/import/realm-poc.json:ro
+    ports:
+      - "127.0.0.1:${KEYCLOAK_PORT:-8180}:8080"   # chỉ để debug; admin console qua ${KEYCLOAK_PUBLIC_URL}/admin/
+    # Không dùng /health/ready: nó báo UP khi Keycloak còn đang import realm (request lúc đó bị 503).
+    # Kiểm thẳng discovery của realm poc -> healthy nghĩa là realm đã dùng được. Image không có curl nên dùng /dev/tcp.
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /realms/poc/.well-known/openid-configuration HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && head -1 <&3 | grep -q ' 200 '"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+    networks:
+      poc-net:
+        aliases: [keycloak]
+
+  # Nối Fusio vào Keycloak: tạo/cập nhật Identity OpenIDConnect "Keycloak-LDAP" trên app backend (apps/fusio).
+  # Cần fusio và keycloak đang chạy:  docker compose run --rm fusio-sso-init   (chạy lại nhiều lần vẫn an toàn)
+  # Không khai báo depends_on vì fusio và keycloak ở hai profile khác nhau; script tự chờ hai bên sẵn sàng.
+  # Siết Fusio ở tầng database (chạy lại được):
+  # 1. Xoá HẲN connection "System" (database của chính Fusio). Xoá trên giao diện/API chỉ đặt status=deleted,
+  #    mà Fusio tra connection theo tên/id KHÔNG kiểm status -> action SQL vẫn dùng được. Migration của Fusio
+  #    không tạo lại dòng này (DataSyncronizer không ghi fusio_connection).
+  # 2. Fusio ghi NGUYÊN header (kể cả Authorization: Bearer ...) vào fusio_log, ai có backend.log đọc được và
+  #    dùng lại token của hệ thống gọi. Trigger che Authorization/Cookie lúc ghi, và che các dòng log cũ.
+  fusio-harden:
+    profiles: ["fusio-sso"]
+    image: mysql:8.4
+    container_name: poc-fusio-harden
+    restart: "no"                  # chạy sau khi Fusio đã lên (fusio-mysql thuộc profile khác nên không depends_on)
+    environment:
+      MYSQL_PWD: ${FUSIO_DB_PASSWORD}
+    entrypoint: ["mysql", "-h", "fusio-mysql", "-u", "fusio", "fusio", "-e"]
+    command:
+      - >-
+        DELETE FROM fusio_connection WHERE class = 'Fusio.Impl.Connection.System';
+        SELECT CONCAT('Connection System: xoa ', ROW_COUNT(), ' dong') AS harden;
+        DROP TRIGGER IF EXISTS fusio_log_redact;
+        CREATE TRIGGER fusio_log_redact BEFORE INSERT ON fusio_log FOR EACH ROW
+        SET NEW.header = REGEXP_REPLACE(NEW.header, '^(Authorization|Cookie): .*$$', '$$1: <redacted>', 1, 0, 'm');
+        UPDATE fusio_log SET header = REGEXP_REPLACE(header, '^(Authorization|Cookie): .*$$', '$$1: <redacted>', 1, 0, 'm')
+        WHERE header LIKE '%Authorization: %' OR header LIKE '%Cookie: %';
+        SELECT CONCAT('Log: che token trong ', ROW_COUNT(), ' dong cu; trigger fusio_log_redact da tao') AS harden;
+    networks:
+      - poc-net
+
+  fusio-sso-init:
+    profiles: ["fusio-sso"]
+    image: python:3.12-slim
+    container_name: poc-fusio-sso-init
+    restart: "no"
+    depends_on:
+      fusio-harden:
+        condition: service_completed_successfully
+    command: ["python", "-I", "/fusio_sso_setup.py"]
+    environment:
+      FUSIO_INTERNAL_URL: http://fusio
+      FUSIO_PUBLIC_URL: ${FUSIO_PUBLIC_URL:-http://localhost:8070}
+      FUSIO_BACKEND_USER: admin
+      FUSIO_BACKEND_PASSWORD: ${FUSIO_BACKEND_PASSWORD:?Thiếu FUSIO_BACKEND_PASSWORD trong .env}
+      KEYCLOAK_PUBLIC_URL: ${KEYCLOAK_PUBLIC_URL:-http://localhost:8180}
+      KEYCLOAK_INTERNAL_URL: http://keycloak:8080
+      KEYCLOAK_REALM: poc
+      KEYCLOAK_FUSIO_CLIENT_SECRET: ${KEYCLOAK_FUSIO_CLIENT_SECRET:?Thiếu KEYCLOAK_FUSIO_CLIENT_SECRET trong .env}
+      FUSIO_SSO_ROLE: ${FUSIO_SSO_ROLE:-Pending}   # role cho user LDAP đăng nhập lần đầu: không có quyền, chờ admin cấp
+    volumes:
+      - ./scripts/fusio_sso_setup.py:/fusio_sso_setup.py:ro
+    networks:
+      - poc-net
+
+  # ==========================================
+  # DATA API PLATFORM (profile dap): sản phẩm thay Fusio, chạy cùng profile sso + netserve
+  #
+  #   [partner-net] hệ thống ──https──► netserve:9443 ──► /oauth/token ──► keycloak (client_credentials)
+  #                                                  └──► /v1/...      ──► dap-api (guard: JWT + chính sách + hạn mức)
+  #   [host]        DE/admin ──http──► 127.0.0.1:8095 ──► dap-portal (SSO Keycloak, quy trình duyệt, cấp hệ thống)
+  #
+  #   docker compose --profile sso --profile netserve --profile dap up -d --build
+  #   docker compose run --rm dap-keycloak-init     # lần đầu (chạy lại được): client dap-portal + dap-control
+  # ==========================================
+  dap-db:
+    profiles: ["dap"]
+    image: postgres:${KEYCLOAK_DB_VERSION:-18-alpine}
+    container_name: poc-dap-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: dap
+      POSTGRES_USER: dap
+      POSTGRES_PASSWORD: ${DAP_DB_PASSWORD:?Thiếu DAP_DB_PASSWORD trong .env}
+    volumes:
+      - dap_db:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U dap -d dap"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    networks:
+      - poc-net
+
+  # Redis riêng cho chính sách: Redis cache (poc-redis) chạy allkeys-lru, có thể đẩy mất khoá chính sách
+  # -> ở đây noeviction + AOF (restart không mất bộ đếm quota, không mất trạng thái thu hồi).
+  dap-redis:
+    profiles: ["dap"]
+    image: redis:7.4-alpine
+    container_name: poc-dap-redis
+    restart: unless-stopped
+    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction", "--appendonly", "yes", "--appendfsync", "everysec"]
+    volumes:
+      - dap_redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - poc-net
+
+  # Data plane: cùng image FastAPI, bật guard (AUTH_MODE=jwt). Không mở cổng host: chỉ đi qua netserve.
+  dap-api:
+    profiles: ["dap"]
+    build: ./fastapi
+    image: poc-data-api/fastapi:local
+    container_name: poc-dap-api
+    restart: unless-stopped
+    depends_on:
+      starrocks-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      dap-redis:
+        condition: service_healthy
+    environment:
+      STARROCKS_HOST: starrocks
+      STARROCKS_PORT: "9030"
+      STARROCKS_USER: api_reader
+      STARROCKS_PASSWORD: ${API_READER_PASSWORD:?Thiếu API_READER_PASSWORD trong .env}
+      STARROCKS_POOL_SIZE: "8"
+      STARROCKS_PREPARED: ${FASTAPI_PREPARED:-true}
+      STARROCKS_TIMEOUT_MARGIN_SEC: "5"
+      REDIS_URL: redis://redis:6379/0           # cache kết quả (LRU)
+      CACHE_ENABLED: ${FASTAPI_CACHE_ENABLED:-true}
+      API_DIR: /app/apis
+      API_RELOAD_INTERVAL_SEC: "2"
+      AUTH_MODE: jwt
+      OIDC_ISSUER: ${KEYCLOAK_PUBLIC_URL:-http://localhost:8180}/realms/poc
+      OIDC_JWKS_URL: http://keycloak:8080/realms/poc/protocol/openid-connect/certs
+      OIDC_AUDIENCE: dap-api
+      POLICY_REDIS_URL: redis://dap-redis:6379/0
+      TOKEN_URL: ${DAP_PUBLIC_API_URL:-https://netserve:9443}/oauth/token
+      TRUSTED_PROXY_HOSTS: netserve              # chỉ tin X-Real-IP do netserve ghi
+    volumes:
+      - ./fastapi/dap-apis:/app/apis:ro          # portal là nơi duy nhất ghi
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      poc-net:
+        aliases: [dap-api]
+
+  # Control plane + portal. Một worker: các vòng nền (đồng bộ chính sách, đọc usage, health check) chạy một bản.
+  dap-portal:
+    profiles: ["dap"]
+    build: ./fastapi
+    image: poc-data-api/fastapi:local
+    container_name: poc-dap-portal
+    restart: unless-stopped
+    command: ["uvicorn", "app.control.app:app", "--host", "0.0.0.0", "--port", "8095", "--workers", "1", "--proxy-headers", "--forwarded-allow-ips", "127.0.0.1"]
+    depends_on:
+      starrocks-init:
+        condition: service_completed_successfully
+      dap-db:
+        condition: service_healthy
+      dap-redis:
+        condition: service_healthy
+      dap-api:
+        condition: service_started
+    environment:
+      STARROCKS_HOST: starrocks
+      STARROCKS_PORT: "9030"
+      STARROCKS_USER: api_reader                 # chạy thử SQL bằng đúng user chỉ-SELECT của Data API
+      STARROCKS_PASSWORD: ${API_READER_PASSWORD:?Thiếu API_READER_PASSWORD trong .env}
+      STARROCKS_POOL_SIZE: "2"
+      STARROCKS_PREPARED: ${FASTAPI_PREPARED:-true}
+      CACHE_ENABLED: "false"
+      API_STARTUP_LOAD: "false"
+      API_DIR: /app/apis
+      HISTORY_DIR: /app/apis-history
+      DATA_API_URL: http://dap-api:8080
+      DAP_DB_URL: postgresql://dap:${DAP_DB_PASSWORD:?Thiếu DAP_DB_PASSWORD trong .env}@dap-db:5432/dap
+      DAP_REDIS_URL: redis://dap-redis:6379/0
+      DAP_PORTAL_URL: http://localhost:${DAP_PORTAL_PORT:-8095}
+      DAP_PUBLIC_API_URL: ${DAP_PUBLIC_API_URL:-https://netserve:9443}
+      KEYCLOAK_INTERNAL_URL: http://keycloak:8080
+      KEYCLOAK_PUBLIC_URL: ${KEYCLOAK_PUBLIC_URL:-http://localhost:8180}
+      KEYCLOAK_REALM: poc
+      DAP_PORTAL_CLIENT_SECRET: ${DAP_PORTAL_CLIENT_SECRET:?Thiếu DAP_PORTAL_CLIENT_SECRET trong .env}
+      DAP_CONTROL_CLIENT_SECRET: ${DAP_CONTROL_CLIENT_SECRET:?Thiếu DAP_CONTROL_CLIENT_SECRET trong .env}
+    volumes:
+      - ./fastapi/dap-apis:/app/apis             # ghi được: bộ API đang phục vụ (Git được)
+      - ./fastapi/dap-apis-history:/app/apis-history
+    ports:
+      - "127.0.0.1:${DAP_PORTAL_PORT:-8095}:8095"   # http://localhost:8095/portal/  (chỉ máy nội bộ)
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8095/portal/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - poc-net
+
+  # Tạo/cập nhật client dap-portal + dap-control trong realm poc (cần keycloak đang chạy).
+  dap-keycloak-init:
+    profiles: ["dap"]
+    image: python:3.12-slim
+    container_name: poc-dap-keycloak-init
+    restart: "no"
+    command: ["python", "-I", "-X", "utf8", "/dap_keycloak_setup.py"]
+    environment:
+      KEYCLOAK_INTERNAL_URL: http://keycloak:8080
+      KEYCLOAK_REALM: poc
+      KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?Thiếu KEYCLOAK_ADMIN_PASSWORD trong .env}
+      DAP_PORTAL_URL: http://localhost:${DAP_PORTAL_PORT:-8095}
+      DAP_PORTAL_CLIENT_SECRET: ${DAP_PORTAL_CLIENT_SECRET:?Thiếu DAP_PORTAL_CLIENT_SECRET trong .env}
+      DAP_CONTROL_CLIENT_SECRET: ${DAP_CONTROL_CLIENT_SECRET:?Thiếu DAP_CONTROL_CLIENT_SECRET trong .env}
+    volumes:
+      - ./scripts/dap_keycloak_setup.py:/dap_keycloak_setup.py:ro
+    networks:
+      - poc-net
+
+  # Hệ thống mẫu gọi Data API Platform từ partner-net (token client_credentials qua netserve:9443).
+  #   docker compose run --rm dap-client
+  dap-client:
+    profiles: ["dap"]
+    image: python:3.12-slim
+    container_name: poc-dap-client
+    restart: "no"
+    command: ["python", "-I", "-X", "utf8", "/app/dap_client.py"]
+    environment:
+      DAP_URL: ${DAP_PUBLIC_API_URL:-https://netserve:9443}
+      CA_FILE: /ca/ca.crt
+      CLIENT_ID: ${DAP_CLIENT_ID:-}
+      CLIENT_SECRET: ${DAP_CLIENT_SECRET:-}
+      API_PATH: ${DAP_CLIENT_API_PATH:-/v1/kpi/daily}
+      API_QUERY: ${DAP_CLIENT_API_QUERY:-}
+    volumes:
+      - ./partner/dap_client.py:/app/dap_client.py:ro
+      - ./tls/ca.crt:/ca/ca.crt:ro
+    networks:
+      - partner-net
+
+  # ==========================================
+  # 9. NETSERVE (profile netserve): lối vào HTTPS duy nhất cho hệ thống khác trong mạng nội bộ
+  #
+  #   [partner-net]  bao-cao-x ──https──► netserve:443  ──http──► fusio:80      [poc-net]
+  #                  (trình duyệt) ─────► netserve:8443 ──http──► keycloak:8080
+  #
+  # Cert do CA riêng của PoC ký (đóng vai CA nội bộ công ty). Lên thật: thay netserve.crt/.key bằng cert IT cấp.
+  # ==========================================
+  pki-init:
+    profiles: ["netserve"]
+    image: alpine:${ALPINE_VERSION:-3.25}
+    container_name: poc-pki-init
+    restart: "no"
+    entrypoint: ["sh", "/gen-pki.sh"]
+    environment:
+      TLS_HOSTNAME: netserve
+    volumes:
+      - pki:/pki
+      - ./tls/gen-pki.sh:/gen-pki.sh:ro
+      - ./tls:/out                 # chỉ ca.crt (public) được chép ra đây
+
+  netserve:
+    profiles: ["netserve"]
+    image: nginx:${NGINX_VERSION:-1.30-alpine}
+    container_name: poc-netserve
+    restart: unless-stopped
+    depends_on:
+      pki-init:
+        condition: service_completed_successfully
+    volumes:
+      - ./conf/netserve/nginx.conf:/etc/nginx/nginx.conf:ro
+      - pki:/pki:ro
+    ports:
+      # Máy host đóng vai máy của DE: cần dòng "127.0.0.1 netserve" trong file hosts
+      - "127.0.0.1:443:443"
+      - "127.0.0.1:8443:8443"
+      - "127.0.0.1:9443:9443"   # Data API Platform (profile dap)
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 443 && nc -z 127.0.0.1 8443 && nc -z 127.0.0.1 9443"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      poc-net:
+        aliases: [netserve]
+      partner-net:
+        aliases: [netserve]
+
+  # Hệ thống "Báo cáo X": chỉ nằm trong partner-net, tin CA nội bộ, gọi API bằng App key/secret do DE bàn giao.
+  #   docker compose run --rm bao-cao-x
+  bao-cao-x:
+    profiles: ["netserve"]
+    image: python:3.12-slim
+    container_name: poc-bao-cao-x
+    restart: "no"
+    command: ["python", "-I", "-X", "utf8", "/app/client.py"]
+    environment:
+      NETSERVE_URL: https://netserve
+      CA_FILE: /ca/ca.crt
+      APP_KEY: ${BAO_CAO_X_APP_KEY:-}
+      APP_SECRET: ${BAO_CAO_X_APP_SECRET:-}
+      API_PATH: ${BAO_CAO_X_API_PATH:-/v1/kpi/daily}
+      API_QUERY: ${BAO_CAO_X_API_QUERY:-}
+    volumes:
+      - ./partner/client.py:/app/client.py:ro
+      - ./tls/ca.crt:/ca/ca.crt:ro
+    networks:
+      - partner-net
+
+  # ==========================================
+  # 10. LOAD TEST: k6 (profile loadtest) — docker compose run --rm k6 run /scripts/api1.js
+  # ==========================================
+  k6:
+    profiles: ["loadtest"]
+    image: grafana/k6:${K6_VERSION:-0.55.0}
+    container_name: poc-k6
+    restart: "no"
+    environment:
+      GATEWAY_URL: http://gateway:8000
+      DIRECT_URL: http://data-api:8080
+      API_KEY: loadtest-local-key
+    volumes:
+      - ./loadtest:/scripts:ro
+    networks:
+      - poc-net

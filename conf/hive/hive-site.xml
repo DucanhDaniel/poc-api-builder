@@ -1,0 +1,46 @@
+<?xml version="1.0"?>
+<!-- Hive Metastore (standalone) cho Iceberg catalog. StarRocks tạo/đọc bảng Iceberg qua thrift://hive-metastore:9083. -->
+<configuration>
+  <property>
+    <name>javax.jdo.option.ConnectionDriverName</name>
+    <value>org.postgresql.Driver</value>
+  </property>
+  <property>
+    <name>javax.jdo.option.ConnectionURL</name>
+    <value>jdbc:postgresql://postgres-metastore:5432/metastore_db</value>
+  </property>
+  <property>
+    <name>javax.jdo.option.ConnectionUserName</name>
+    <value>hive</value>
+  </property>
+  <property>
+    <!-- Lấy từ biến môi trường của container (Hadoop Configuration hỗ trợ ${env.X}) -->
+    <name>javax.jdo.option.ConnectionPassword</name>
+    <value>${env.HIVE_METASTORE_DB_PASSWORD}</value>
+  </property>
+  <property>
+    <name>hive.metastore.uris</name>
+    <value>thrift://hive-metastore:9083</value>
+  </property>
+  <property>
+    <name>hive.metastore.warehouse.dir</name>
+    <value>hdfs://namenode:8020/warehouse</value>
+  </property>
+  <property>
+    <name>hive.metastore.schema.verification</name>
+    <value>true</value>
+  </property>
+  <property>
+    <name>datanucleus.autoCreateSchema</name>
+    <value>false</value>
+  </property>
+  <property>
+    <name>hive.metastore.event.db.notification.api.auth</name>
+    <value>false</value>
+  </property>
+  <property>
+    <!-- Iceberg không dùng SerDe của Hive: đọc schema từ metadata thay vì báo lỗi -->
+    <name>metastore.storage.schema.reader.impl</name>
+    <value>org.apache.hadoop.hive.metastore.SerDeStorageSchemaReader</value>
+  </property>
+</configuration>

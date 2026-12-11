@@ -1,0 +1,140 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "fusio.fullname" . }}-web
+  labels: {{- include "fusio.labels" . | nindent 4 }}
+    app.kubernetes.io/component: web
+spec:
+  {{- if not .Values.web.autoscaling.enabled }}
+  replicas: {{ .Values.web.replicas }}
+  {{- end }}
+  selector:
+    matchLabels: {{- include "fusio.selector" . | nindent 6 }}
+      app.kubernetes.io/component: web
+  strategy:
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  template:
+    metadata:
+      labels: {{- include "fusio.selector" . | nindent 8 }}
+        app.kubernetes.io/component: web
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}{{ toYaml . | nindent 8 }}{{ end }}
+    spec:
+      {{- include "fusio.hostAliases" . | nindent 6 }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      initContainers:
+        - name: init
+          image: {{ include "fusio.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/opt/fusio-k8s/init.sh"]
+          env:
+            {{- include "fusio.env" . | nindent 12 }}
+            - name: LOCK_TIMEOUT
+              value: {{ .Values.initJob.lockTimeoutSeconds | quote }}
+            - name: HARDEN_REMOVE_SYSTEM
+              value: {{ ternary "1" "0" .Values.harden.removeSystemConnection | quote }}
+            - name: HARDEN_REDACT_LOG
+              value: {{ ternary "1" "0" .Values.harden.redactLogTrigger | quote }}
+            - name: RATE_DEFAULT
+              value: {{ .Values.rateLimits.default | quote }}
+            - name: RATE_ANONYMOUS
+              value: {{ .Values.rateLimits.anonymous | quote }}
+          volumeMounts: {{- include "fusio.volumeMounts" . | nindent 12 }}
+      containers:
+        - name: fusio
+          image: {{ include "fusio.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/opt/fusio-k8s/start-web.sh"]
+          env: {{- include "fusio.env" . | nindent 12 }}
+          ports:
+            - { name: http, containerPort: 80 }
+          # /system/about: không gọi DB nguồn. Không dùng /system/health cho probe: nó kiểm mọi connection
+          # (StarRocks...), nguồn chậm/chết là mọi pod bị rút khỏi Service dù API khác vẫn chạy được.
+          startupProbe:
+            httpGet: { path: /system/about, port: http }
+            periodSeconds: 3
+            failureThreshold: 40
+          readinessProbe:
+            httpGet: { path: /system/about, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            tcpSocket: { port: http }
+            periodSeconds: 20
+            failureThreshold: 3
+          # SIGTERM làm Apache dừng NGAY, trong khi Service còn gửi request tới pod vài giây (kube-proxy chưa cập nhật)
+          # -> rớt kết nối mỗi lần rollout/scale down. Chờ endpoint bị gỡ, rồi graceful-stop: xử lý xong request
+          # đang chạy mới thoát.
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep {{ .Values.web.preStopSleepSeconds }}; /usr/sbin/apache2ctl -k graceful-stop; sleep 2"]
+          resources: {{- toYaml .Values.web.resources | nindent 12 }}
+          volumeMounts: {{- include "fusio.volumeMounts" . | nindent 12 }}
+      terminationGracePeriodSeconds: {{ add .Values.web.preStopSleepSeconds 30 }}
+      volumes: {{- include "fusio.volumes" . | nindent 8 }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      affinity:
+        {{- if .Values.affinity }}
+        {{- toYaml .Values.affinity | nindent 8 }}
+        {{- else }}
+        # rải pod web ra các node khác nhau nếu được
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels: {{- include "fusio.selector" . | nindent 20 }}
+                    app.kubernetes.io/component: web
+        {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "fusio.fullname" . }}
+  labels: {{- include "fusio.labels" . | nindent 4 }}
+spec:
+  type: {{ .Values.service.type }}
+  selector: {{- include "fusio.selector" . | nindent 4 }}
+    app.kubernetes.io/component: web
+  ports:
+    - { name: http, port: {{ .Values.service.port }}, targetPort: http }
+{{- if .Values.web.podDisruptionBudget }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "fusio.fullname" . }}-web
+  labels: {{- include "fusio.labels" . | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.web.podDisruptionBudget.minAvailable }}
+  selector:
+    matchLabels: {{- include "fusio.selector" . | nindent 6 }}
+      app.kubernetes.io/component: web
+{{- end }}
+{{- if .Values.web.autoscaling.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "fusio.fullname" . }}-web
+  labels: {{- include "fusio.labels" . | nindent 4 }}
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: {{ include "fusio.fullname" . }}-web }
+  minReplicas: {{ .Values.web.autoscaling.minReplicas }}
+  maxReplicas: {{ .Values.web.autoscaling.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: { type: Utilization, averageUtilization: {{ .Values.web.autoscaling.targetCPUUtilizationPercentage }} }
+{{- end }}

@@ -1,0 +1,53 @@
+<div class="alert alert-warning">
+  <strong>Secret chỉ hiện một lần, ngay tại đây.</strong>
+  Tải file bàn giao hoặc chép secret gửi cho đầu mối của hệ thống <strong>{{info().name}}</strong> qua kênh an toàn.
+  Rời trang này là không xem lại được nữa; mất secret thì vào danh sách bấm <em>Đổi secret</em>.
+</div>
+
+<div class="fusio-detail mb-3">
+  <div class="row mb-2">
+    <div class="col-lg-2 fw-bold">URL API</div>
+    <div class="col-lg-10"><code>{{baseUrl()}}</code></div>
+  </div>
+  <div class="row mb-2">
+    <div class="col-lg-2 fw-bold">CA nội bộ</div>
+    <div class="col-lg-10"><code>{{baseUrl()}}/ca.crt</code></div>
+  </div>
+  <div class="row mb-2">
+    <div class="col-lg-2 fw-bold">App</div>
+    <div class="col-lg-10">{{credentials().appName}}</div>
+  </div>
+  <div class="row mb-2">
+    <div class="col-lg-2 fw-bold">App-Key</div>
+    <div class="col-lg-10">
+      <code>{{credentials().appKey}}</code>
+      <button class="btn btn-sm btn-outline-secondary ms-2" ngxClipboard [cbContent]="credentials().appKey">Copy</button>
+    </div>
+  </div>
+  <div class="row mb-2">
+    <div class="col-lg-2 fw-bold">App-Secret</div>
+    <div class="col-lg-10">
+      @if (showSecret()) {
+        <code>{{credentials().appSecret}}</code>
+      } @else {
+        <code>••••••••••••••••</code>
+      }
+      <button class="btn btn-sm btn-outline-secondary ms-2" (click)="showSecret.set(!showSecret())">{{showSecret() ? 'Ẩn' : 'Hiện'}}</button>
+      <button class="btn btn-sm btn-outline-secondary ms-1" ngxClipboard [cbContent]="credentials().appSecret" (cbOnSuccess)="saved.set(true)">Copy</button>
+    </div>
+  </div>
+</div>
+
+<button class="btn btn-primary" (click)="download()"><i class="bi bi-download"></i> Tải file bàn giao (.txt)</button>
+
+<details class="mt-3">
+  <summary>Xem nội dung file bàn giao</summary>
+  <pre class="border rounded p-2 mt-2 bg-light">{{showSecret() ? text() : text().replace(credentials().appSecret, '••••••••••••••••')}}</pre>
+</details>
+
+<hr>
+<div class="form-check mb-2">
+  <input class="form-check-input" type="checkbox" id="handover-saved" [ngModel]="saved()" (ngModelChange)="saved.set($event)">
+  <label class="form-check-label" for="handover-saved">Tôi đã lưu / gửi secret, hiểu rằng sẽ không xem lại được.</label>
+</div>
+<button class="btn btn-success" [disabled]="!saved()" (click)="done.emit()">Xong</button>

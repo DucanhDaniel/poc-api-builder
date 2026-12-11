@@ -1,0 +1,9 @@
+apiVersion: v2
+name: fusio
+description: >-
+  Fusio (API từ SQL) chạy nhiều replica trên Kubernetes. Fusio không có Helm chart chính thức;
+  chart này tách entrypoint "một container làm hết" của image gốc thành init (migrate có khoá) +
+  web (chỉ Apache, scale được) + worker (cron + messenger, đúng 1 bản).
+type: application
+version: 0.1.0
+appVersion: "7.2.1"

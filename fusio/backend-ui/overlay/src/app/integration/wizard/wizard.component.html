@@ -1,0 +1,154 @@
+<h1>
+  <a routerLink="/integration">Hệ thống kết nối</a> /
+  Cấp API cho hệ thống mới
+</h1>
+
+<ol class="list-inline mb-3">
+  @for (label of ['Thông tin hệ thống', 'Chọn API', 'Xem lại', 'Bàn giao']; track $index) {
+    <li class="list-inline-item">
+      <span class="badge rounded-pill" [class.bg-primary]="step() === $index + 1" [class.bg-success]="step() > $index + 1" [class.bg-secondary]="step() < $index + 1">{{$index + 1}}</span>
+      <span [class.fw-bold]="step() === $index + 1">{{label}}</span>
+      @if ($index < 3) { <i class="bi bi-chevron-right text-muted"></i> }
+    </li>
+  }
+</ol>
+
+<fusio-message [response]="response()"></fusio-message>
+
+@if (step() === 1) {
+  <div class="row g-3" style="max-width: 900px">
+    <div class="col-md-4">
+      <label class="form-label fw-bold" for="code">Mã hệ thống *</label>
+      <input id="code" class="form-control" [(ngModel)]="info.code" placeholder="bao-cao-x" [class.is-invalid]="codeError()">
+      <div class="form-text">Dùng làm tên scope và app; user là <code>{{prefix}}{{info.code || 'mã'}}</code>.</div>
+      @if (codeError()) { <div class="invalid-feedback">{{codeError()}}</div> }
+    </div>
+    <div class="col-md-8">
+      <label class="form-label fw-bold" for="name">Tên hệ thống *</label>
+      <input id="name" class="form-control" [(ngModel)]="info.name" placeholder="Hệ thống báo cáo X">
+    </div>
+    <div class="col-md-6">
+      <label class="form-label fw-bold" for="contact">Đầu mối</label>
+      <input id="contact" class="form-control" [(ngModel)]="info.contact" placeholder="Tên, phòng ban, số điện thoại">
+    </div>
+    <div class="col-md-6">
+      <label class="form-label fw-bold" for="email">Email đầu mối</label>
+      <input id="email" type="email" class="form-control" [(ngModel)]="info.email" placeholder="(bỏ trống nếu không có)">
+      <div class="form-text">Mỗi email chỉ gắn được với một hệ thống.</div>
+    </div>
+    <div class="col-md-6">
+      <label class="form-label fw-bold" for="ip">IP nguồn</label>
+      <input id="ip" class="form-control" [(ngModel)]="info.sourceIp" placeholder="10.1.2.3">
+      <div class="form-text">Chỉ để ghi nhận và đối chiếu log; Fusio không chặn theo IP.</div>
+    </div>
+  </div>
+  <div class="mt-4">
+    <a routerLink="/integration" class="btn btn-outline-secondary">Huỷ</a>
+    <button class="btn btn-primary ms-2" [disabled]="busy()" (click)="next1()">Tiếp <i class="bi bi-chevron-right"></i></button>
+  </div>
+}
+
+@if (step() === 2) {
+  <p>Chọn các API hệ thống <strong>{{info.name}}</strong> được gọi.</p>
+  <table class="table table-sm table-hover">
+    <thead>
+    <tr><th style="width:3em"></th><th>API</th><th>Tên</th><th>Hiện trạng</th></tr>
+    </thead>
+    <tbody>
+    @for (operation of operations(); track operation.id) {
+      <tr (click)="toggle(operation)" style="cursor:pointer">
+        <td><input class="form-check-input" type="checkbox" [checked]="selected().has(operation.id!)" (click)="$event.stopPropagation(); toggle(operation)"></td>
+        <td><code>{{operation.httpMethod}} {{operation.httpPath}}</code></td>
+        <td>{{operation.name}}</td>
+        <td>
+          @if (operation.public) {
+            <span class="badge bg-warning text-dark">Public: ai cũng gọi được, không cần token</span>
+          } @else {
+            <span class="badge bg-light text-dark border">Cần token</span>
+          }
+          @if (!operation.active) { <span class="badge bg-secondary ms-1">Chưa bật</span> }
+        </td>
+      </tr>
+    }
+    </tbody>
+  </table>
+  @if (chosenPublic().length > 0) {
+    <div class="alert alert-warning">
+      <p class="mb-2">Các API sau đang <strong>Public</strong>: cấp quyền cho hệ thống cũng không có tác dụng vì ai trong mạng cũng gọi được, không cần token.</p>
+      @for (operation of chosenPublic(); track operation.id) {
+        <div class="form-check">
+          <input class="form-check-input" type="checkbox" [id]="'unpub' + operation.id" [checked]="unpublish().has(operation.id!)" (change)="toggleUnpublish(operation)">
+          <label class="form-check-label" [for]="'unpub' + operation.id">Tắt Public cho <code>{{operation.httpMethod}} {{operation.httpPath}}</code></label>
+        </div>
+      }
+      <div class="small mt-2">Tắt Public thì mọi nơi đang gọi API này không kèm token sẽ bị 401.</div>
+    </div>
+  }
+  <div class="mt-3">
+    <button class="btn btn-outline-secondary" (click)="back()"><i class="bi bi-chevron-left"></i> Quay lại</button>
+    <button class="btn btn-primary ms-2" (click)="next2()">Tiếp <i class="bi bi-chevron-right"></i></button>
+  </div>
+}
+
+@if (step() === 3) {
+  <div class="fusio-detail" style="max-width: 900px">
+    <div class="row mb-2"><div class="col-lg-3 fw-bold">Hệ thống</div><div class="col-lg-9">{{info.name}} (<code>{{info.code}}</code>)</div></div>
+    <div class="row mb-2"><div class="col-lg-3 fw-bold">Đầu mối</div><div class="col-lg-9">{{info.contact || '-'}} {{info.email ? '· ' + info.email : ''}}</div></div>
+    <div class="row mb-2"><div class="col-lg-3 fw-bold">IP nguồn</div><div class="col-lg-9">{{info.sourceIp || '-'}}</div></div>
+    <div class="row mb-2"><div class="col-lg-3 fw-bold">API được gọi</div>
+      <div class="col-lg-9">
+        @for (operation of chosen(); track operation.id) {
+          <div><code>{{operation.httpMethod}} {{operation.httpPath}}</code>
+            @if (unpublish().has(operation.id!)) { <span class="badge bg-warning text-dark ms-1">sẽ tắt Public</span> }
+            @else if (operation.public) { <span class="badge bg-danger ms-1">vẫn Public</span> }
+          </div>
+        }
+      </div>
+    </div>
+  </div>
+  <div class="card mt-3" style="max-width: 900px">
+    <div class="card-body small">
+      Sẽ tạo trong Fusio:
+      scope <code>{{info.code}}</code> gồm {{chosen().length}} API;
+      user <code>{{prefix}}{{info.code}}</code> (role Consumer, chỉ mang scope <code>{{info.code}}</code>, không đăng nhập giao diện);
+      app <code>{{info.code}}</code> → App-Key / App-Secret.
+    </div>
+  </div>
+
+  @if (steps().length > 0) {
+    <ul class="list-unstyled mt-3">
+      @for (item of steps(); track $index) {
+        <li>
+          @if (item.state === 'ok') { <i class="bi bi-check-circle text-success"></i> }
+          @if (item.state === 'skip') { <i class="bi bi-dash-circle text-secondary"></i> }
+          @if (item.state === 'error') { <i class="bi bi-x-circle text-danger"></i> }
+          {{item.label}} @if (item.message) { <span class="text-muted">— {{item.message}}</span> }
+        </li>
+      }
+    </ul>
+  }
+
+  <div class="mt-3">
+    <button class="btn btn-outline-secondary" [disabled]="busy()" (click)="back()"><i class="bi bi-chevron-left"></i> Quay lại</button>
+    <button class="btn btn-success ms-2" [disabled]="busy()" (click)="execute()">
+      @if (busy()) { <span class="spinner-border spinner-border-sm"></span> }
+      Tạo và lấy App-Key / Secret
+    </button>
+  </div>
+}
+
+@if (step() === 4) {
+  <ul class="list-unstyled">
+    @for (item of steps(); track $index) {
+      <li>
+        @if (item.state === 'ok') { <i class="bi bi-check-circle text-success"></i> }
+        @if (item.state === 'skip') { <i class="bi bi-dash-circle text-secondary"></i> }
+        @if (item.state === 'error') { <i class="bi bi-x-circle text-danger"></i> }
+        {{item.label}} @if (item.message) { <span class="text-muted">— {{item.message}}</span> }
+      </li>
+    }
+  </ul>
+  @if (credentials(); as credentials) {
+    <app-integration-handover [info]="info" [credentials]="credentials" [operations]="chosen()" (done)="finish()"></app-integration-handover>
+  }
+}

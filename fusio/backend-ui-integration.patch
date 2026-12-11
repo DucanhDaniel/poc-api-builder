@@ -1,0 +1,122 @@
+diff -ru a2/src/app/app.routes.ts b2/src/app/app.routes.ts
+--- a/src/app/app.routes.ts	2026-12-07 15:30:42.861405800 +0700
++++ b/src/app/app.routes.ts	2026-12-07 15:30:43.486061400 +0700
+@@ -78,6 +78,8 @@
+ import {ListComponent as PageList} from "./consumer/page/list/list.component";
+ import {DetailComponent as PageDetail} from "./consumer/page/detail/detail.component";
+ import {FormComponent as PageForm} from "./consumer/page/form/form.component";
++import {ListComponent as IntegrationList} from "./integration/list/list.component";
++import {WizardComponent as IntegrationWizard} from "./integration/wizard/wizard.component";
+ import {ListComponent as FormList} from "./consumer/form/list/list.component";
+ import {DetailComponent as FormDetail} from "./consumer/form/detail/detail.component";
+ import {FormComponent as FormForm} from "./consumer/form/form/form.component";
+@@ -168,6 +170,10 @@
+   { path: 'test', canActivate: [isAuthenticated], children: EntityRoute.getAll(TestList, TestDetail, TestForm) },
+   { path: 'bundle', canActivate: [isAuthenticated], children: EntityRoute.getAll(BundleList, BundleDetail, BundleForm) },
+ 
++  { path: 'integration', canActivate: [isAuthenticated], children: [
++    { path: '', component: IntegrationList },
++    { path: 'new', component: IntegrationWizard },
++  ] },
+   { path: 'app', canActivate: [isAuthenticated], children: EntityRoute.getAll(AppList, AppDetail, AppForm) },
+   { path: 'scope', canActivate: [isAuthenticated], children: EntityRoute.getAll(ScopeList, ScopeDetail, ScopeForm) },
+   { path: 'user', canActivate: [isAuthenticated], children: EntityRoute.getAll(UserList, UserDetail, UserForm) },
+diff -ru a2/src/app/consumer/app/detail/detail.component.html b2/src/app/consumer/app/detail/detail.component.html
+--- a/src/app/consumer/app/detail/detail.component.html	2026-12-07 15:30:43.238469900 +0700
++++ b/src/app/consumer/app/detail/detail.component.html	2026-12-07 15:30:43.487062100 +0700
+@@ -48,16 +48,7 @@
+       <div class="row">
+         <div class="col-lg-2 fw-bold">App-Secret</div>
+         <div class="col-lg-10">
+-          @if (hideSecret) {
+-            <span><code>...</code></span>
+-          }
+-          @else {
+-            <span><code>{{selected.appSecret}}</code></span>
+-          }
+-          <div class="btn-group float-end">
+-            <button class="btn btn-sm btn-secondary" ngxClipboard [cbContent]="selected.appSecret">Copy</button>
+-            <button class="btn btn-sm btn-secondary" (click)="hideSecret = !hideSecret">Show</button>
+-          </div>
++          <span class="text-muted">Chỉ hiện một lần lúc cấp. Mất secret: vào <a routerLink="/integration">Hệ thống kết nối</a> bấm Đổi secret.</span>
+         </div>
+       </div>
+       <div class="row">
+diff -ru a2/src/app/consumer/app/detail/detail.component.ts b2/src/app/consumer/app/detail/detail.component.ts
+--- a/src/app/consumer/app/detail/detail.component.ts	2026-12-07 15:30:43.382234900 +0700
++++ b/src/app/consumer/app/detail/detail.component.ts	2026-12-07 15:30:43.488567400 +0700
+@@ -1,9 +1,8 @@
+ import {Component} from '@angular/core';
+ import {Detail, ErrorService, MessageComponent, ScopesComponent} from "ngx-fusio-sdk";
+ import {BackendApp} from "fusio-sdk";
+-import {ActivatedRoute, Router} from "@angular/router";
++import {ActivatedRoute, Router, RouterLink} from "@angular/router";
+ import {AppService} from "../../../services/app.service";
+-import {ClipboardModule} from "ngx-clipboard";
+ import {DatePipe, JsonPipe} from "@angular/common";
+ import {EditorComponent} from "ngx-monaco-editor-v2";
+ import {FormsModule} from "@angular/forms";
+@@ -13,7 +12,7 @@
+   templateUrl: './detail.component.html',
+   imports: [
+     MessageComponent,
+-    ClipboardModule,
++    RouterLink,
+     ScopesComponent,
+     DatePipe,
+     EditorComponent,
+@@ -24,8 +23,6 @@
+ })
+ export class DetailComponent extends Detail<BackendApp> {
+ 
+-  hideSecret = true;
+-
+   constructor(private service: AppService, route: ActivatedRoute, router: Router, error: ErrorService) {
+     super(route, router, error);
+   }
+diff -ru a2/src/app/navigation.service.ts b2/src/app/navigation.service.ts
+--- a/src/app/navigation.service.ts	2026-12-07 15:30:42.995438900 +0700
++++ b/src/app/navigation.service.ts	2026-12-07 15:30:43.487062100 +0700
+@@ -36,6 +36,18 @@
+     return {
+       "entries": [
+         {
++          "title": "Tích hợp",
++          "visible": true,
++          "children": [
++            {
++              "title": "Hệ thống kết nối",
++              "icon": "bi-plug",
++              "path": "/integration",
++              "scope": "backend.user"
++            }
++          ]
++        },
++        {
+           "title": "API",
+           "visible": true,
+           "children": [
+diff -ru a2/src/app/services/app.service.ts b2/src/app/services/app.service.ts
+--- a/src/app/services/app.service.ts	2026-12-07 15:30:43.115701700 +0700
++++ b/src/app/services/app.service.ts	2026-12-07 15:30:43.487062100 +0700
+@@ -11,12 +11,18 @@
+     super();
+   }
+ 
++  // Secret chỉ hiện một lần lúc cấp (trang Hệ thống kết nối); giao diện không hiện lại, kể cả khung JSON.
++  // API backend vẫn trả appSecret cho ai có scope backend.app: đây là che ở giao diện, không phải phân quyền.
+   async getAll(parameters: Array<any>): Promise<CommonCollection<BackendApp>> {
+-    return this.fusio.getClient().backend().app().getAll(...parameters);
++    const result = await this.fusio.getClient().backend().app().getAll(...parameters);
++    (result.entry || []).forEach((entry) => delete entry.appSecret);
++    return result;
+   }
+ 
+   async get(id: string): Promise<BackendApp> {
+-    return this.fusio.getClient().backend().app().get(id);
++    const app = await this.fusio.getClient().backend().app().get(id);
++    delete app.appSecret;
++    return app;
+   }
+ 
+   async create(entity: BackendApp): Promise<CommonMessage> {

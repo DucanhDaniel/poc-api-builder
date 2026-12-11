@@ -1,0 +1,29 @@
+# Ingest OpenAPI của phương án đang chạy vào OpenMetadata (API Services – REST connector).
+#   1. Lấy JWT của ingestion-bot: OM UI -> Settings -> Bots -> ingestion-bot, ghi vào OM_JWT_TOKEN trong .env
+#   2. OM_OPENAPI_URL theo phương án:
+#        fastapi: http://data-api:8080/openapi.json
+#        fusio:   http://fusio/system/generator/spec-openapi        (kèm OM_SERVICE_NAME=fusio_poc_api)
+#   3. docker compose run --rm om-ingest
+source:
+  type: rest
+  serviceName: ${OM_SERVICE_NAME}        # là tiền tố FQN của mọi endpoint; mặc định lakehouse_data_api
+  serviceConnection:
+    config:
+      type: Rest
+      openAPISchemaConnection:           # OM 2.x: URL nằm trong openAPISchemaConnection (1.x: openAPISchemaURL ngay dưới config)
+        openAPISchemaURL: ${OM_OPENAPI_URL}
+  sourceConfig:
+    config:
+      type: ApiMetadata
+      markDeletedApiCollections: true
+      overrideMetadata: true
+sink:
+  type: metadata-rest
+  config: {}
+workflowConfig:
+  loggerLevel: INFO
+  openMetadataServerConfig:
+    hostPort: ${OM_SERVER_URL}
+    authProvider: openmetadata
+    securityConfig:
+      jwtToken: ${OM_JWT_TOKEN}

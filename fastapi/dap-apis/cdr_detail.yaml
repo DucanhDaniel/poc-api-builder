@@ -1,0 +1,34 @@
+# API 2 — dữ liệu chi tiết có phân trang keyset + has_more
+name: cdr_detail
+path: /v1/cdr/detail
+group: cdr
+owner: team-de-telecom
+tags: [PII.Sensitive]
+summary: Chi tiết cuộc gọi, phân trang keyset theo call_id
+timeout_sec: 30
+default_limit: 1000
+max_limit: 5000
+date_range: [from_date, to_date]
+max_date_range_days: 7
+cache_ttl_sec: 0
+pagination:
+  key: call_id          # cột duy nhất, tăng dần
+  initial: 0            # :_after ở trang đầu
+params:
+  from_date: {type: date, required: true}
+  to_date:   {type: date, required: true}
+  province:  {type: str, max_length: 64}
+response:
+  call_id: int
+  call_time: datetime
+  province: str
+  caller_msisdn: str
+  duration_sec: int
+  call_type: str
+sql: |
+  SELECT call_id, call_time, province, caller_msisdn, duration_sec, call_type
+  FROM iceberg_catalog.telecom.cdr_detail
+  WHERE call_date BETWEEN :from_date AND :to_date
+    AND (:province IS NULL OR province = :province)
+    AND call_id > :_after
+  ORDER BY call_id
