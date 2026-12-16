@@ -13,107 +13,12 @@
   "eventsEnabled": true,
   "eventsExpiration": 604800,
   "enabledEventTypes": ["LOGIN", "LOGIN_ERROR", "CODE_TO_TOKEN", "CODE_TO_TOKEN_ERROR", "CLIENT_LOGIN", "CLIENT_LOGIN_ERROR", "LOGOUT", "REFRESH_TOKEN"],
-  "roles": {
-    "realm": [
-      {
-        "name": "fusio-user",
-        "description": "Được đăng nhập Fusio qua client fusio (luồng fusio-browser chặn ai không có role này)"
-      }
-    ]
-  },
   "groups": [
-    { "name": "api-admins", "path": "/api-admins", "realmRoles": ["fusio-user"] },
-    { "name": "data-engineers", "path": "/data-engineers", "realmRoles": ["fusio-user"] },
+    { "name": "api-admins", "path": "/api-admins" },
+    { "name": "data-engineers", "path": "/data-engineers" },
     { "name": "api-consumers", "path": "/api-consumers" }
   ],
-  "authenticationFlows": [
-    {
-      "id": "6f1c2a52-7d0e-4c3b-9a8e-f05100000001",
-      "alias": "fusio-browser",
-      "description": "Đăng nhập như browser flow, sau đó từ chối user không có role fusio-user",
-      "providerId": "basic-flow",
-      "topLevel": true,
-      "builtIn": false,
-      "authenticationExecutions": [
-        { "authenticatorFlow": true, "flowAlias": "fusio-browser authenticate", "requirement": "REQUIRED", "priority": 10, "userSetupAllowed": false },
-        { "authenticatorFlow": true, "flowAlias": "fusio-browser access check", "requirement": "CONDITIONAL", "priority": 20, "userSetupAllowed": false }
-      ]
-    },
-    {
-      "alias": "fusio-browser authenticate",
-      "description": "Cookie SSO hoặc form username/password (user kiểm qua LDAP)",
-      "providerId": "basic-flow",
-      "topLevel": false,
-      "builtIn": false,
-      "authenticationExecutions": [
-        { "authenticator": "auth-cookie", "authenticatorFlow": false, "requirement": "ALTERNATIVE", "priority": 10, "userSetupAllowed": false },
-        { "authenticatorFlow": true, "flowAlias": "fusio-browser forms", "requirement": "ALTERNATIVE", "priority": 20, "userSetupAllowed": false }
-      ]
-    },
-    {
-      "alias": "fusio-browser forms",
-      "providerId": "basic-flow",
-      "topLevel": false,
-      "builtIn": false,
-      "authenticationExecutions": [
-        { "authenticator": "auth-username-password-form", "authenticatorFlow": false, "requirement": "REQUIRED", "priority": 10, "userSetupAllowed": false }
-      ]
-    },
-    {
-      "alias": "fusio-browser access check",
-      "description": "Nằm ngoài nhánh cookie: user đã có phiên SSO từ ứng dụng khác cũng bị kiểm",
-      "providerId": "basic-flow",
-      "topLevel": false,
-      "builtIn": false,
-      "authenticationExecutions": [
-        { "authenticator": "conditional-user-role", "authenticatorConfig": "fusio-not-fusio-user", "authenticatorFlow": false, "requirement": "REQUIRED", "priority": 10, "userSetupAllowed": false },
-        { "authenticator": "deny-access-authenticator", "authenticatorConfig": "fusio-deny-message", "authenticatorFlow": false, "requirement": "REQUIRED", "priority": 20, "userSetupAllowed": false }
-      ]
-    }
-  ],
-  "authenticatorConfig": [
-    { "alias": "fusio-not-fusio-user", "config": { "condUserRole": "fusio-user", "negate": "true" } },
-    { "alias": "fusio-deny-message", "config": { "denyErrorMessage": "Tài khoản không thuộc nhóm được dùng Fusio (api-admins, data-engineers)" } }
-  ],
   "clients": [
-    {
-      "clientId": "fusio",
-      "name": "Fusio (Identity OpenIDConnect)",
-      "description": "Fusio đăng nhập qua Keycloak bằng Authorization Code, đổi code và gọi userinfo từ phía server",
-      "enabled": true,
-      "protocol": "openid-connect",
-      "publicClient": false,
-      "clientAuthenticatorType": "client-secret",
-      "secret": "${KEYCLOAK_FUSIO_CLIENT_SECRET}",
-      "standardFlowEnabled": true,
-      "implicitFlowEnabled": false,
-      "directAccessGrantsEnabled": false,
-      "serviceAccountsEnabled": false,
-      "fullScopeAllowed": false,
-      "redirectUris": ["${FUSIO_PUBLIC_URL}/consumer/identity/*"],
-      "webOrigins": ["${FUSIO_PUBLIC_URL}"],
-      "attributes": {
-        "post.logout.redirect.uris": "${FUSIO_PUBLIC_URL}/*"
-      },
-      "authenticationFlowBindingOverrides": {
-        "browser": "6f1c2a52-7d0e-4c3b-9a8e-f05100000001"
-      },
-      "protocolMappers": [
-        {
-          "name": "groups",
-          "protocol": "openid-connect",
-          "protocolMapper": "oidc-group-membership-mapper",
-          "config": {
-            "claim.name": "groups",
-            "full.path": "false",
-            "id.token.claim": "true",
-            "access.token.claim": "true",
-            "userinfo.token.claim": "true",
-            "introspection.token.claim": "true"
-          }
-        }
-      ]
-    },
     {
       "clientId": "etl-job",
       "name": "ETL job (máy gọi máy)",
@@ -164,36 +69,92 @@
         "name": "ldap-poc",
         "providerId": "ldap",
         "config": {
-          "enabled": ["true"],
-          "priority": ["0"],
-          "vendor": ["other"],
-          "connectionUrl": ["ldap://openldap:389"],
-          "startTls": ["false"],
-          "useTruststoreSpi": ["never"],
-          "connectionPooling": ["true"],
-          "connectionTimeout": ["5000"],
-          "authType": ["simple"],
-          "bindDn": ["cn=svc-keycloak,ou=services,dc=poc,dc=local"],
-          "bindCredential": ["${LDAP_KEYCLOAK_BIND_PASSWORD}"],
-          "usersDn": ["ou=people,dc=poc,dc=local"],
-          "searchScope": ["1"],
-          "userObjectClasses": ["inetOrgPerson"],
-          "usernameLDAPAttribute": ["uid"],
-          "rdnLDAPAttribute": ["uid"],
-          "uuidLDAPAttribute": ["entryUUID"],
+          "enabled": [
+            "true"
+          ],
+          "priority": [
+            "0"
+          ],
+          "vendor": [
+            "other"
+          ],
+          "connectionUrl": [
+            "ldap://openldap:389"
+          ],
+          "startTls": [
+            "false"
+          ],
+          "useTruststoreSpi": [
+            "never"
+          ],
+          "connectionPooling": [
+            "true"
+          ],
+          "connectionTimeout": [
+            "5000"
+          ],
+          "authType": [
+            "simple"
+          ],
+          "bindDn": [
+            "cn=svc-keycloak,ou=services,dc=poc,dc=local"
+          ],
+          "bindCredential": [
+            "${LDAP_KEYCLOAK_BIND_PASSWORD}"
+          ],
+          "usersDn": [
+            "ou=people,dc=poc,dc=local"
+          ],
+          "searchScope": [
+            "1"
+          ],
+          "userObjectClasses": [
+            "inetOrgPerson"
+          ],
+          "usernameLDAPAttribute": [
+            "uid"
+          ],
+          "rdnLDAPAttribute": [
+            "uid"
+          ],
+          "uuidLDAPAttribute": [
+            "entryUUID"
+          ],
           "editMode": ["READ_ONLY"],
-          "importEnabled": ["true"],
-          "syncRegistrations": ["false"],
-          "trustEmail": ["true"],
-          "pagination": ["false"],
-          "batchSizeForSync": ["1000"],
-          "fullSyncPeriod": ["-1"],
-          "changedSyncPeriod": ["-1"],
+          "importEnabled": [
+            "true"
+          ],
+          "syncRegistrations": [
+            "false"
+          ],
+          "trustEmail": [
+            "true"
+          ],
+          "pagination": [
+            "false"
+          ],
+          "batchSizeForSync": [
+            "1000"
+          ],
+          "fullSyncPeriod": [
+            "-1"
+          ],
+          "changedSyncPeriod": [
+            "-1"
+          ],
           "cachePolicy": ["MAX_LIFESPAN"],
-          "maxLifespan": ["300000"],
-          "validatePasswordPolicy": ["false"],
-          "allowKerberosAuthentication": ["false"],
-          "useKerberosForPasswordAuthentication": ["false"]
+          "maxLifespan": [
+            "300000"
+          ],
+          "validatePasswordPolicy": [
+            "false"
+          ],
+          "allowKerberosAuthentication": [
+            "false"
+          ],
+          "useKerberosForPasswordAuthentication": [
+            "false"
+          ]
         },
         "subComponents": {
           "org.keycloak.storage.ldap.mappers.LDAPStorageMapper": [
@@ -201,63 +162,123 @@
               "name": "username",
               "providerId": "user-attribute-ldap-mapper",
               "config": {
-                "ldap.attribute": ["uid"],
-                "user.model.attribute": ["username"],
-                "is.mandatory.in.ldap": ["true"],
-                "read.only": ["true"],
-                "always.read.value.from.ldap": ["false"]
+                "ldap.attribute": [
+                  "uid"
+                ],
+                "user.model.attribute": [
+                  "username"
+                ],
+                "is.mandatory.in.ldap": [
+                  "true"
+                ],
+                "read.only": [
+                  "true"
+                ],
+                "always.read.value.from.ldap": [
+                  "false"
+                ]
               }
             },
             {
               "name": "email",
               "providerId": "user-attribute-ldap-mapper",
               "config": {
-                "ldap.attribute": ["mail"],
-                "user.model.attribute": ["email"],
-                "is.mandatory.in.ldap": ["false"],
-                "read.only": ["true"],
-                "always.read.value.from.ldap": ["false"]
+                "ldap.attribute": [
+                  "mail"
+                ],
+                "user.model.attribute": [
+                  "email"
+                ],
+                "is.mandatory.in.ldap": [
+                  "false"
+                ],
+                "read.only": [
+                  "true"
+                ],
+                "always.read.value.from.ldap": [
+                  "false"
+                ]
               }
             },
             {
               "name": "first name",
               "providerId": "user-attribute-ldap-mapper",
               "config": {
-                "ldap.attribute": ["givenName"],
-                "user.model.attribute": ["firstName"],
-                "is.mandatory.in.ldap": ["true"],
-                "read.only": ["true"],
-                "always.read.value.from.ldap": ["true"]
+                "ldap.attribute": [
+                  "givenName"
+                ],
+                "user.model.attribute": [
+                  "firstName"
+                ],
+                "is.mandatory.in.ldap": [
+                  "true"
+                ],
+                "read.only": [
+                  "true"
+                ],
+                "always.read.value.from.ldap": [
+                  "true"
+                ]
               }
             },
             {
               "name": "last name",
               "providerId": "user-attribute-ldap-mapper",
               "config": {
-                "ldap.attribute": ["sn"],
-                "user.model.attribute": ["lastName"],
-                "is.mandatory.in.ldap": ["true"],
-                "read.only": ["true"],
-                "always.read.value.from.ldap": ["true"]
+                "ldap.attribute": [
+                  "sn"
+                ],
+                "user.model.attribute": [
+                  "lastName"
+                ],
+                "is.mandatory.in.ldap": [
+                  "true"
+                ],
+                "read.only": [
+                  "true"
+                ],
+                "always.read.value.from.ldap": [
+                  "true"
+                ]
               }
             },
             {
               "name": "groups",
               "providerId": "group-ldap-mapper",
               "config": {
-                "groups.dn": ["ou=groups,dc=poc,dc=local"],
-                "group.name.ldap.attribute": ["cn"],
-                "group.object.classes": ["groupOfNames"],
-                "preserve.group.inheritance": ["false"],
-                "ignore.missing.groups": ["false"],
-                "membership.ldap.attribute": ["member"],
+                "groups.dn": [
+                  "ou=groups,dc=poc,dc=local"
+                ],
+                "group.name.ldap.attribute": [
+                  "cn"
+                ],
+                "group.object.classes": [
+                  "groupOfNames"
+                ],
+                "preserve.group.inheritance": [
+                  "false"
+                ],
+                "ignore.missing.groups": [
+                  "false"
+                ],
+                "membership.ldap.attribute": [
+                  "member"
+                ],
                 "membership.attribute.type": ["DN"],
-                "membership.user.ldap.attribute": ["uid"],
-                "memberof.ldap.attribute": ["memberOf"],
+                "membership.user.ldap.attribute": [
+                  "uid"
+                ],
+                "memberof.ldap.attribute": [
+                  "memberOf"
+                ],
                 "mode": ["READ_ONLY"],
                 "user.roles.retrieve.strategy": ["LOAD_GROUPS_BY_MEMBER_ATTRIBUTE"],
-                "drop.non.existing.groups.during.sync": ["false"],
-                "groups.path": ["/"]
+                "drop.non.existing.groups.during.sync": [
+                  "false"
+                ],
+                "groups.path": [
+                  "/"
+                ]
               }
             }
           ]

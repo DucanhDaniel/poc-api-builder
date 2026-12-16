@@ -132,9 +132,47 @@ def ensure_audience_scope(tok):
         print(f"[dap-kc] bổ sung mapper audience cho {AUD_SCOPE}")
 
 
+USER_AUD_SCOPE = "dap-user-audience"
+USER_AUDIENCES = ["starrocks", "dap-portal"]
+SSA_ID = "ssa-sim"
+SSA_SECRET = os.environ.get("SSA_SIM_CLIENT_SECRET", "")
+
+
+def ensure_user_audience_scope(tok):
+    """Token NGƯỜI DÙNG (portal, SSA) mang aud "starrocks" (StarRocks nhận để đăng nhập user JWT) và "dap-portal"
+    (control plane nhận khi SSA chuyển token sang). Trả id của scope."""
+    st, scopes, _ = req("GET", f"/admin/realms/{REALM}/client-scopes", tok)
+    cur = next((x for x in scopes if x["name"] == USER_AUD_SCOPE), None)
+    if cur is None:
+        st, d, _ = req("POST", f"/admin/realms/{REALM}/client-scopes", tok, {
+            "name": USER_AUD_SCOPE, "protocol": "openid-connect",
+            "description": "Audience cho token người dùng: StarRocks (user JWT) + control plane DAP",
+            "attributes": {"include.in.token.scope": "false", "display.on.consent.screen": "false"}})
+        if st != 201:
+            sys.exit(f"[dap-kc] tạo client scope {USER_AUD_SCOPE} lỗi HTTP {st}: {d}")
+        st, scopes, _ = req("GET", f"/admin/realms/{REALM}/client-scopes", tok)
+        cur = next(x for x in scopes if x["name"] == USER_AUD_SCOPE)
+    have = {m["name"] for m in cur.get("protocolMappers", [])}
+    for aud in USER_AUDIENCES:
+        if f"audience-{aud}" not in have:
+            req("POST", f"/admin/realms/{REALM}/client-scopes/{cur['id']}/protocol-mappers/models", tok, {
+                "name": f"audience-{aud}", "protocol": "openid-connect", "protocolMapper": "oidc-audience-mapper",
+                "config": {"included.custom.audience": aud, "access.token.claim": "true", "id.token.claim": "false",
+                           "introspection.token.claim": "true"}})
+    print(f"[dap-kc] client scope {USER_AUD_SCOPE}: aud={USER_AUDIENCES}")
+    return cur["id"]
+
+
+def attach_default_scope(tok, client, scope_id):
+    st, d, _ = req("PUT", f"/admin/realms/{REALM}/clients/{client['id']}/default-client-scopes/{scope_id}", tok)
+    if st not in (200, 204):
+        sys.exit(f"[dap-kc] gán scope cho {client['clientId']} lỗi HTTP {st}: {d}")
+
+
 def main():
     tok = admin_token()
-    upsert_client(tok, {
+    user_scope = ensure_user_audience_scope(tok)
+    portal = upsert_client(tok, {
         "clientId": PORTAL_ID, "name": "Data API Platform - portal", "enabled": True,
         "protocol": "openid-connect", "publicClient": False, "clientAuthenticatorType": "client-secret",
         "secret": PORTAL_SECRET,
@@ -147,6 +185,19 @@ def main():
                        "use.refresh.tokens": "true"},
         "protocolMappers": [GROUPS_MAPPER],
     })
+    attach_default_scope(tok, portal, user_scope)
+    if SSA_SECRET:
+        # Đóng vai SSA trong PoC: SSA thật đăng nhập người dùng bằng Authorization Code; ở đây bật password grant
+        # để script demo lấy được token người dùng không cần trình duyệt. KHÔNG làm vậy ở production.
+        ssa = upsert_client(tok, {
+            "clientId": SSA_ID, "name": "SSA (mô phỏng, chỉ PoC)", "enabled": True,
+            "protocol": "openid-connect", "publicClient": False, "clientAuthenticatorType": "client-secret",
+            "secret": SSA_SECRET, "standardFlowEnabled": False, "implicitFlowEnabled": False,
+            "directAccessGrantsEnabled": True, "serviceAccountsEnabled": False, "redirectUris": [], "webOrigins": [],
+            "attributes": {"access.token.lifespan": "300"},
+            "protocolMappers": [GROUPS_MAPPER],
+        })
+        attach_default_scope(tok, ssa, user_scope)
     control = upsert_client(tok, {
         "clientId": CONTROL_ID, "name": "Data API Platform - control plane", "enabled": True,
         "protocol": "openid-connect", "publicClient": False, "clientAuthenticatorType": "client-secret",

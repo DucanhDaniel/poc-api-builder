@@ -1,0 +1,28 @@
+# Ghi đè cho VPS (COMPOSE_FILE=docker-compose.yml:docker-compose.vps.yml, do scripts/vps.sh env đặt).
+#
+# StarRocks KHÔNG chạy được trên VPS (CPU Xeon E5-2620 v4 không có AVX2, image StarRocks đòi AVX2). Tách đôi:
+#   máy dev (Windows)  StarRocks + HDFS + Hive Metastore
+#   VPS                Keycloak, LDAP, netserve, DAP (dap-api, dap-portal, Postgres, Redis)
+#
+#   dap-api/dap-portal ──starrocks:9030──► sr-relay (host network, nghe 172.17.0.1:9030)
+#        ──► 127.0.0.1:19030 trên VPS ══ ssh -R (scripts/vps.sh tunnel, máy dev mở) ══► StarRocks máy dev :9030
+#
+# Tunnel do máy dev mở nên máy dev phải bật thì DAP mới truy vấn được. Mỗi truy vấn đi qua internet: số đo độ trễ
+# và tải trên cấu hình này KHÔNG dùng để so sánh.
+#
+# Chạy trên VPS bằng --no-deps (không kéo theo starrocks/starrocks-init): sh scripts/vps.sh up
+
+services:
+  sr-relay:
+    image: alpine/socat:${SOCAT_VERSION:-1.8.0.3}
+    container_name: poc-sr-relay
+    restart: unless-stopped
+    network_mode: host
+    # Chỉ nghe trên IP docker0 (container thấy, internet không thấy); đầu kia là cổng ssh -R trên loopback của VPS
+    command: ["TCP-LISTEN:9030,bind=${SR_RELAY_BIND:-172.17.0.1},fork,reuseaddr", "TCP:127.0.0.1:${SR_TUNNEL_PORT:-19030}"]
+
+  dap-api:
+    extra_hosts: ["starrocks:host-gateway"]
+
+  dap-portal:
+    extra_hosts: ["starrocks:host-gateway"]

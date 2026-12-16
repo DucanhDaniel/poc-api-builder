@@ -24,8 +24,9 @@ from app import main as core  # noqa: E402
 API_DIR = core.API_DIR
 
 FIELD_ORDER = ["name", "path", "group", "owner", "tags", "summary", "description", "timeout_sec", "default_limit",
-               "max_limit", "date_range", "max_date_range_days", "cache_ttl_sec", "pagination", "stability", "sunset", "params",
+               "max_limit", "date_range", "max_date_range_days", "cache_ttl_sec", "resources", "pagination", "stability", "sunset", "params",
                "response", "sql"]
+RESOURCE_KEYS = ["max_concurrency", "dop", "mem_mb"]
 _CAST = {"int": int, "float": float, "decimal": float, "bool": lambda v: str(v).lower() in ("1", "true", "yes")}
 
 
@@ -73,6 +74,12 @@ def clean_spec(raw: dict) -> dict:
     for k in ("timeout_sec", "default_limit", "max_limit", "max_date_range_days", "cache_ttl_sec"):
         if k in spec:
             spec[k] = int(spec[k])
+    res = {k: int(v) for k, v in (raw.get("resources") or {}).items() if not _empty(v)}
+    if res:  # khoá lạ giữ lại để ApiSpec báo lỗi, không lặng lẽ bỏ
+        spec["resources"] = dict(sorted(res.items(), key=lambda kv: RESOURCE_KEYS.index(kv[0])
+                                        if kv[0] in RESOURCE_KEYS else len(RESOURCE_KEYS)))
+    else:
+        spec.pop("resources", None)
     if "sql" in spec:
         spec["sql"] = "\n".join(line.rstrip() for line in str(spec["sql"]).strip().splitlines()) + "\n"
     return {k: spec[k] for k in FIELD_ORDER if k in spec}
@@ -80,9 +87,9 @@ def clean_spec(raw: dict) -> dict:
 
 def render_yaml(spec: dict, author: str, note: str = "") -> str:
     now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    header = f"# Tạo/sửa qua trang quản trị: {author}, {now}\n"
+    header = f"# Edited in the admin portal by {author}, {now}\n"
     if note:
-        header += "".join(f"# Ghi chú: {line}\n" for line in note.strip().splitlines())
+        header += "".join(f"# Note: {line}\n" for line in note.strip().splitlines())
     return header + yaml.dump(spec, Dumper=_Dumper, sort_keys=False, allow_unicode=True, width=120)
 
 
@@ -105,8 +112,9 @@ def err(stage: str, message: str) -> dict:
     return {"ok": False, "stage": stage, "error": message}
 
 
-def check_spec(raw: dict, author: str = "admin", probe: bool = True, note: str = "") -> dict:
-    """Kiểm như Data API sẽ kiểm khi nạp: cấu trúc, trùng name/path với các API khác, chạy thử SQL."""
+def check_spec(raw: dict, author: str = "admin", probe: bool = True, note: str = "", sr=None) -> dict:
+    """Kiểm như Data API sẽ kiểm khi nạp: cấu trúc, trùng name/path với các API khác, chạy thử SQL.
+    sr: danh tính chạy thử (control plane: chính người đăng); mặc định pool của Data API."""
     spec = clean_spec(raw)
     try:
         model = core.ApiSpec.model_validate(spec)
@@ -121,7 +129,7 @@ def check_spec(raw: dict, author: str = "admin", probe: bool = True, note: str =
         return err("conflict", str(e))
     if probe:
         try:
-            core.probe_sql(core.build_api(model))
+            core.probe_sql(core.build_api(model), sr)
         except core.ApiDefinitionError as e:
             return err("sql", str(e))
         except core.ApiError as e:
@@ -155,28 +163,50 @@ def guess_param_type(name: str) -> str:
     return "str"
 
 
-def analyze_sql(sql: str, param_types: dict[str, str] | None = None) -> dict:
+# Chuỗi trong nháy và comment: thay bằng khoảng trắng (cùng độ dài) để tìm ký tự lạ nằm NGOÀI chúng
+_SQL_QUOTED = re.compile(r"(--[^\n]*|/\*.*?\*/)|'(?:[^'\\]|\\.|'')*'|\"(?:[^\"\\]|\\.)*\"|`[^`]*`", re.S)
+
+
+def explain_sql_error(sql: str, message: str, line_offset: int = 0) -> str:
+    """Lỗi StarRocks dễ đọc hơn: trừ số dòng mà DAP bọc thêm quanh SQL (subquery LIMIT 0...), và khi là lỗi cú pháp
+    thì chỉ ra ký tự không phải ASCII nằm ngoài chuỗi/comment (thường do bộ gõ tiếng Việt: ] thành Ư, [ thành Ơ)."""
+    if line_offset:
+        message = re.sub(r"\bline (\d+)", lambda m: f"line {max(1, int(m.group(1)) - line_offset)}", message)
+    if "syntax" not in message.lower():
+        return message
+    masked = _SQL_QUOTED.sub(lambda m: " " * len(m.group()), sql)
+    for i, ch in enumerate(masked):
+        if ord(ch) > 127 and not ch.isspace():
+            line, col = sql.count("\n", 0, i) + 1, i - sql.rfind("\n", 0, i)
+            return (f"{message}\nUnexpected character '{ch}' at line {line}, column {col}, outside any string or "
+                    f"comment. It was probably typed by accident.")
+    return message
+
+
+def analyze_sql(sql: str, param_types: dict[str, str] | None = None, sr=None) -> dict:
     """Đọc SQL: tìm tham số :ten (đoán kiểu), chạy thử LIMIT 0 để lấy tên + kiểu cột trả về. Gọi trong threadpool."""
     param_types = param_types or {}
     sql = sql.strip()
     if not core._SELECT_RE.match(sql) or ";" in sql:
-        return err("sql", "Chỉ nhận một câu SELECT (hoặc WITH ... SELECT), không có ';'")
+        return err("sql", "Only a single SELECT or WITH ... SELECT statement is allowed, without ';'")
     inner = sql.replace(core.SNAPSHOT_PLACEHOLDER, "")
     names = list(dict.fromkeys(core.compile_sql(inner, True)[1]))
     params = [{"name": n, "type": param_types.get(n) or guess_param_type(n)}
               for n in names if n != core.KEYSET_PARAM]
-    bind = {p["name"]: core._PROBE_SAMPLE.get(p["type"], "") for p in params}
+    # "date:yyyymmdd": cột ngày lưu dạng số -> chạy thử với số 20000101
+    bind = {p["name"]: (20000101 if p["type"] == "date:yyyymmdd" else core._PROBE_SAMPLE.get(p["type"], ""))
+            for p in params}
     bind[core.KEYSET_PARAM] = 0
     probe_sql, order = core.compile_sql(f"SELECT * FROM (\n{inner}\n) _probe LIMIT 0", core.USE_PREPARED)
     try:
-        cols = core.db.describe(probe_sql, tuple(bind[n] for n in order), 30)
+        cols = (sr or core.db).describe(probe_sql, tuple(bind[n] for n in order), 30)
     except core.ApiError as e:
-        return err("sql", f"{e.__cause__ or e.body.message}")
+        return err("sql", explain_sql_error(sql, f"{e.__cause__ or e.body.message}", line_offset=1))
     return {"ok": True, "params": params, "columns": [{"name": c, "type": sql_type(t)} for c, t in cols],
             "uses_keyset": core.KEYSET_PARAM in names, "uses_snapshot": core.SNAPSHOT_PLACEHOLDER in sql}
 
 
-async def preview(raw_spec: dict, params: dict[str, Any]) -> dict:
+async def preview(raw_spec: dict, params: dict[str, Any], sr=None) -> dict:
     """Chạy đúng đường xử lý của Data API (kiểm tham số, khoảng ngày, LIMIT, keyset), không cache."""
     spec = clean_spec(raw_spec)
     try:
@@ -187,11 +217,11 @@ async def preview(raw_spec: dict, params: dict[str, Any]) -> dict:
     try:
         q = api.query_model.model_validate({k: v for k, v in params.items() if v not in ("", None)})
     except ValidationError as e:
-        return {"status": 400, "body": {"error": {"code": "INVALID_PARAMS", "message": "Tham số không hợp lệ",
+        return {"status": 400, "body": {"error": {"code": "INVALID_PARAMS", "message": "Invalid parameters",
                                                   "details": json.loads(e.json(include_url=False))}}}
     request = Request({"type": "http", "method": "GET", "path": model.path, "headers": [], "query_string": b""})
     try:
-        resp = await core.execute(api, q, request)
+        resp = await core.execute(api, q, request, sr)
     except core.ApiError as e:
         detail = e.body.model_dump(exclude_none=True)
         if e.__cause__ is not None:
@@ -208,42 +238,48 @@ def breaking_changes(old: dict, new: dict) -> list[str]:
     nói rõ để người duyệt quyết định)."""
     out: list[str] = []
     if old.get("path") != new.get("path"):
-        out.append(f"Đổi path {old.get('path')} -> {new.get('path')}: bên gọi path cũ nhận 404")
+        out.append(f"Path changed {old.get('path')} -> {new.get('path')}: calls to the old path return 404")
     old_resp, new_resp = old.get("response", {}), new.get("response", {})
     for col, t in old_resp.items():
         if col not in new_resp:
-            out.append(f"Bỏ cột response '{col}'")
+            out.append(f"Response column '{col}' removed")
         elif new_resp[col] != t:
-            out.append(f"Đổi kiểu cột response '{col}': {t} -> {new_resp[col]}")
+            out.append(f"Response column '{col}' type changed: {t} -> {new_resp[col]}")
     old_p, new_p = old.get("params", {}), new.get("params", {})
     for n, p in old_p.items():
         if n not in new_p:
-            out.append(f"Bỏ tham số '{n}': bên gọi còn gửi sẽ nhận 400 (tham số lạ)")
+            out.append(f"Parameter '{n}' removed: callers still sending it get 400")
         else:
             if new_p[n].get("type") != p.get("type"):
-                out.append(f"Đổi kiểu tham số '{n}': {p.get('type')} -> {new_p[n].get('type')}")
+                out.append(f"Parameter '{n}' type changed: {p.get('type')} -> {new_p[n].get('type')}")
             if new_p[n].get("required") and not p.get("required"):
-                out.append(f"Tham số '{n}' chuyển thành bắt buộc")
+                out.append(f"Parameter '{n}' is now required")
     for n, p in new_p.items():
         if n not in old_p and p.get("required"):
-            out.append(f"Thêm tham số bắt buộc '{n}'")
+            out.append(f"New required parameter '{n}'")
     if int(new.get("max_limit", 1000)) < int(old.get("max_limit", 1000)):
-        out.append(f"Giảm max_limit {old.get('max_limit', 1000)} -> {new.get('max_limit', 1000)}")
+        out.append(f"max_limit reduced {old.get('max_limit', 1000)} -> {new.get('max_limit', 1000)}")
     o_days, n_days = old.get("max_date_range_days"), new.get("max_date_range_days")
     if n_days and (not o_days or int(n_days) < int(o_days)):
-        out.append(f"Siết khoảng ngày tối đa {o_days or 'không giới hạn'} -> {n_days} ngày")
+        out.append(f"Max date range reduced {o_days or 'unlimited'} -> {n_days} days")
+    o_res, n_res = old.get("resources") or {}, new.get("resources") or {}
+    for k, what, effect in (("max_concurrency", "max concurrent requests", "callers will see more 503 API_BUSY"),
+                            ("dop", "pipeline DOP", "queries run slower and may time out"),
+                            ("mem_mb", "memory per query in MB", "large queries may fail with 422 QUERY_RESOURCE_LIMIT")):
+        if n_res.get(k) and (not o_res.get(k) or int(n_res[k]) < int(o_res[k])):
+            out.append(f"{what.capitalize()} reduced {o_res.get(k) or 'unlimited'} -> {n_res[k]}: {effect}")
     if (old.get("pagination") or {}).get("key") != (new.get("pagination") or {}).get("key") and old.get("pagination"):
-        out.append("Đổi/bỏ phân trang keyset: next_cursor cũ không còn dùng được")
+        out.append("Keyset pagination changed or removed: existing next_cursor values become invalid")
     return out
 
 
 # --------------------------------------------------------------------------- test mẫu (học từ Fusio Test Runner)
 
 
-async def run_sample(raw_spec: dict, params: dict[str, Any]) -> dict:
+async def run_sample(raw_spec: dict, params: dict[str, Any], sr=None) -> dict:
     """Gọi thật với tham số mẫu đã lưu: phải 200 và mọi dòng khớp schema response (execute đã kiểm từng dòng,
     lệch thì trả 500 SCHEMA_DRIFT)."""
-    res = await preview(raw_spec, params)
+    res = await preview(raw_spec, params, sr)
     body = res.get("body") or {}
     if res["status"] != 200:
         err_ = body.get("error", {})
@@ -258,7 +294,9 @@ CATALOG_SCHEMAS = [x.strip() for x in os.getenv("DAP_CATALOG_SCHEMAS", "api_view
                    if x.strip()]
 
 
-def _plain_query(sql: str) -> list[tuple]:
+def _plain_query(sql: str, sr=None) -> list[tuple]:
+    if sr is not None:
+        return sr.run(sql, (), 30, prepared=False)[1]
     conn = core.db._get_pool().get_connection()
     try:
         cur = conn.cursor()
@@ -271,26 +309,189 @@ def _plain_query(sql: str) -> list[tuple]:
         conn.close()
 
 
-def catalog_tables() -> list[dict]:
-    """Bảng/view mà api_reader đọc được, theo các schema cấu hình. Chạy trong threadpool."""
+def catalog_tables(sr=None, schemas: Optional[list[str]] = None) -> list[dict]:
+    """Bảng/view mà danh tính `sr` (mặc định user của Data API) đọc được, theo các schema cấu hình (hoặc
+    `schemas`). Chạy trong threadpool."""
     out = []
-    for schema in CATALOG_SCHEMAS:
+    for schema in schemas or CATALOG_SCHEMAS:
         if not _IDENT.match(schema) and not re.match(r"^[A-Za-z_]\w*$", schema):
             continue
         try:
-            rows = _plain_query(f"SHOW TABLES FROM {schema}")
+            rows = _plain_query(f"SHOW TABLES FROM {schema}", sr)
             out.append({"schema": schema, "tables": sorted(_s(r[0]) for r in rows)})
         except Exception as e:  # noqa: BLE001 - quyền/catalog lỗi thì vẫn trả các schema khác
             out.append({"schema": schema, "tables": [], "error": str(e)[:200]})
     return out
 
 
-def catalog_columns(table: str) -> list[dict]:
+def catalog_columns(table: str, sr=None) -> list[dict]:
     if not _IDENT.match(table):
-        raise ValueError("Tên bảng không hợp lệ")
-    rows = _plain_query(f"DESC {table}")
+        raise ValueError("Invalid table name")
+    rows = _plain_query(f"DESC {table}", sr)
     return [{"name": _s(r[0]), "type": _s(r[1])} for r in rows]
 
 
 def _s(v: Any) -> str:
     return v.decode() if isinstance(v, (bytes, bytearray)) else str(v)
+
+
+# --------------------------------------------------------------------------- đối tượng mà SQL đọc (cấp quyền cho role API)
+
+DEFAULT_CATALOG = "default_catalog"
+
+
+def referenced_objects(sql: str) -> list[str]:
+    """Bảng/view mà SQL đọc, dạng đủ ba phần catalog.db.tên (chữ thường), bỏ tên CTE. Role của API được cấp SELECT
+    đúng các đối tượng này. Tên chỉ có một phần (phụ thuộc database mặc định của kết nối) bị từ chối: quyền phải
+    chốt được trên một đối tượng cụ thể. ValueError nếu không phân tích được."""
+    import sqlglot
+    from sqlglot import exp
+
+    inner = sql.replace(core.SNAPSHOT_PLACEHOLDER, "")
+    compiled, _ = core.compile_sql(inner, prepared=True)  # :ten -> ? để sqlglot đọc được
+    try:
+        tree = sqlglot.parse_one(compiled, read="starrocks")
+    except sqlglot.errors.ParseError as e:
+        raise ValueError(f"Could not parse the SQL to resolve referenced tables: {str(e)[:300]}") from None
+    ctes = {c.alias_or_name.lower() for c in tree.find_all(exp.CTE)}
+    out: list[str] = []
+    for t in tree.find_all(exp.Table):
+        name = t.name
+        if not name:
+            continue  # bảng sinh từ hàm (vd UNNEST)
+        parts = [p.lower() for p in (t.catalog, t.db, name) if p]
+        if len(parts) == 1:
+            if parts[0] in ctes:
+                continue
+            raise ValueError(f"Table '{name}' must be qualified with its database, e.g. api_views.{name}")
+        if len(parts) == 2:
+            parts = [DEFAULT_CATALOG, *parts]
+        out.append(".".join(parts))
+    return sorted(set(out))
+
+
+# --------------------------------------------------------------------------- tham số hóa (SSA: "chia sẻ dạng API")
+
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_DATETIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2})?$")
+
+
+def _mask_for_parse(sql: str) -> str:
+    """Thay :ten và {snapshot_clause} bằng chuỗi CÙNG ĐỘ DÀI mà sqlglot đọc được, để vị trí ký tự của literal
+    khớp đúng với SQL người dùng gửi lên."""
+    out = []
+    for i, part in enumerate(core._SQL_LITERAL.split(sql)):
+        if i % 2 == 0:
+            part = core._NAMED_PARAM.sub(lambda m: "p" + "_" * (len(m.group(0)) - 1), part)
+            part = part.replace(core.SNAPSHOT_PLACEHOLDER, " " * len(core.SNAPSHOT_PLACEHOLDER))
+        out.append(part)
+    return "".join(out)
+
+
+def _literal_kind(lit) -> tuple[str, Optional[str], Any]:
+    """(type, format, giá trị mẫu dạng bên gọi sẽ truyền) của một literal."""
+    v = lit.this
+    if lit.is_string:
+        if _DATE_RE.match(v):
+            return "date", None, v
+        if _DATETIME_RE.match(v):
+            return "datetime", None, v.replace(" ", "T")
+        return "str", None, v
+    if re.fullmatch(r"\d{8}", v):
+        try:
+            d = dt.datetime.strptime(v, "%Y%m%d").date()
+            if 1990 <= d.year <= 2100:
+                return "date", "yyyymmdd", d.isoformat()
+        except ValueError:
+            pass
+    if re.fullmatch(r"-?\d+", v):
+        return "int", None, int(v)
+    return "float", None, float(v)
+
+
+def suggest_params(sql: str) -> list[dict]:
+    """Giá trị viết cứng trong WHERE/HAVING dạng `cột <op> giá trị` (hoặc BETWEEN) -> đề xuất thành tham số.
+    Trả vị trí ký tự [start, end) trong `sql` để thay chính xác, không đụng định dạng của người viết.
+    Literal trong SELECT/CASE (vd CASE WHEN call_state = 'drop') không đề xuất: đó là logic, không phải bộ lọc."""
+    import sqlglot
+    from sqlglot import exp
+
+    try:
+        tree = sqlglot.parse_one(_mask_for_parse(sql), read="starrocks")
+    except sqlglot.errors.ParseError:
+        return []
+    ops = {exp.GTE: "from", exp.GT: "from", exp.LTE: "to", exp.LT: "to", exp.EQ: "", exp.NEQ: ""}
+    out: list[dict] = []
+    used: set[str] = set(core.compile_sql(sql, True)[1])
+    for lit in tree.find_all(exp.Literal):
+        meta = lit.meta or {}
+        if "start" not in meta or not lit.find_ancestor(exp.Where, exp.Having):
+            continue
+        parent = lit.parent
+        if isinstance(parent, exp.Neg):  # -5
+            continue
+        col = None
+        if isinstance(parent, exp.Between):
+            col = parent.this if isinstance(parent.this, exp.Column) else None
+            prefix = "from" if parent.args.get("low") is lit else "to"
+        elif type(parent) in ops:
+            other = parent.left if parent.right is lit else parent.right
+            col = other if isinstance(other, exp.Column) else None
+            prefix = ops[type(parent)]
+            if prefix and parent.left is lit:  # 20260723 <= part_date: đảo chiều
+                prefix = {"from": "to", "to": "from"}[prefix]
+        if col is None:
+            continue
+        typ, fmt, sample = _literal_kind(lit)
+        base = f"{prefix}_{col.name}" if prefix else col.name
+        name, k = base.lower(), 2
+        while name in used:
+            name, k = f"{base.lower()}_{k}", k + 1
+        used.add(name)
+        start, end = meta["start"], meta["end"] + 1
+        out.append({"id": f"{start}:{end}", "start": start, "end": end, "text": sql[start:end], "column": col.name,
+                    "op": parent.key, "name": name, "type": typ, "format": fmt, "sample": sample})
+    out.sort(key=lambda x: x["start"])
+    # cặp from_/to_ kiểu date trên cùng một cột -> gợi ý date_range
+    for s_ in out:
+        if s_["type"] == "date" and s_["name"].startswith("from_"):
+            pair = next((t for t in out if t["column"] == s_["column"] and t["name"].startswith("to_")
+                         and t["type"] == "date"), None)
+            if pair:
+                s_["date_range"] = [s_["name"], pair["name"]]
+    return out
+
+
+def parameterize(sql: str, picks: list[dict]) -> dict:
+    """Thay các literal được chọn (id lấy từ suggest_params, kèm tên tham số người dùng sửa) bằng :ten.
+    Trả SQL mới + khai báo params + test_params (giá trị cũ) + date_range nếu có."""
+    by_id = {s_["id"]: s_ for s_ in suggest_params(sql)}
+    chosen = []
+    for p in picks:
+        s_ = by_id.get(p.get("id", ""))
+        if not s_:
+            raise ValueError(f"Value {p.get('id')} no longer exists in the SQL. Analyze again.")
+        name = (p.get("name") or s_["name"]).strip()
+        if not re.fullmatch(r"[a-z][a-z0-9_]*", name) or name in core.RESERVED_PARAMS:
+            raise ValueError(f"Invalid parameter name: {name!r}")
+        chosen.append({**s_, "name": name})
+    if len({c["name"] for c in chosen}) != len(chosen):
+        raise ValueError("Two values cannot share a parameter name")
+    new = sql
+    for c in sorted(chosen, key=lambda x: -x["start"]):
+        new = new[:c["start"]] + ":" + c["name"] + new[c["end"]:]
+    params = {c["name"]: {"type": c["type"], "required": True, **({"format": c["format"]} if c["format"] else {})}
+              for c in chosen}
+    names = {c["name"] for c in chosen}
+    dr = next((c["date_range"] for c in chosen if c.get("date_range") and set(c["date_range"]) <= names), None)
+    # Tên trong date_range lấy theo tên đề xuất: người dùng đổi tên thì ánh xạ lại
+    if not dr:
+        froms = [c for c in chosen if c["type"] == "date" and c["op"] in ("gte", "gt", "between")]
+        tos = [c for c in chosen if c["type"] == "date" and c["op"] in ("lte", "lt", "between")]
+        for f_ in froms:
+            t_ = next((t for t in tos if t["column"] == f_["column"] and t is not f_ and t["start"] > f_["start"]), None)
+            if t_:
+                dr = [f_["name"], t_["name"]]
+                break
+    return {"sql": new, "params": params, "test_params": {c["name"]: c["sample"] for c in chosen},
+            "date_range": dr}

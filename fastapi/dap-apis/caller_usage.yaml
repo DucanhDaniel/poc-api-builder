@@ -1,26 +1,42 @@
-# API 3 — truy vấn nặng có chủ đích: khoảng ngày rộng, GROUP BY trên bảng chi tiết.
-# Dùng để kiểm chuỗi timeout: hạ timeout_sec (vd 6 -> StarRocks query_timeout = 1s) hoặc tăng SEED_ROWS.
+# Data API Platform: caller_usage v7
+# Soạn: binh.tran; đăng: binh.tran lúc 2026-12-11 08:24 UTC
+# Thử giao diện: trả bộ nhớ về 1024 MB
 name: caller_usage
 path: /v1/cdr/caller-usage
 group: analytics
 owner: team-de-telecom
-tags: [PII.Sensitive]
+tags:
+- PII.Sensitive
 summary: Tổng sử dụng theo thuê bao trong khoảng ngày
 timeout_sec: 60
 default_limit: 100
 max_limit: 1000
-date_range: [from_date, to_date]
+date_range:
+- from_date
+- to_date
 max_date_range_days: 366
 cache_ttl_sec: 600
+resources:
+  max_concurrency: 4
+  dop: 2
+  mem_mb: 1024
 params:
-  from_date: {type: date, required: true}
-  to_date:   {type: date, required: true}
-  min_calls: {type: int, default: 1, ge: 1, description: Chỉ lấy thuê bao có số cuộc gọi ≥ giá trị này}
+  to_date:
+    type: date
+    required: true
+  from_date:
+    type: date
+    required: true
+  min_calls:
+    ge: 1
+    type: int
+    default: 1
+    description: Chỉ lấy thuê bao có số cuộc gọi ≥ giá trị này
 response:
-  caller_msisdn: str
-  total_calls: int
-  total_duration_sec: int
   active_days: int
+  total_calls: int
+  caller_msisdn: str
+  total_duration_sec: int
 sql: |
   SELECT caller_msisdn,
          COUNT(*)                  AS total_calls,

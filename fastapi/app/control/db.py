@@ -54,6 +54,12 @@ CREATE TABLE IF NOT EXISTS system_grant (
   api_name text NOT NULL REFERENCES api(name),
   granted_by text NOT NULL, granted_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (system_code, api_name));
+-- Hạn mức riêng của hệ thống trên MỘT API (NULL = chỉ áp hạn mức chung của hệ thống). Kiểm thêm, không thay thế.
+ALTER TABLE api_version ADD COLUMN IF NOT EXISTS git_commit text;
+ALTER TABLE system_grant ADD COLUMN IF NOT EXISTS rate_per_min int CHECK (rate_per_min > 0);
+ALTER TABLE system_grant ADD COLUMN IF NOT EXISTS burst int CHECK (burst > 0);
+ALTER TABLE system_grant ADD COLUMN IF NOT EXISTS concurrency int CHECK (concurrency > 0);
+ALTER TABLE system_grant ADD COLUMN IF NOT EXISTS daily_quota int CHECK (daily_quota > 0);
 
 CREATE TABLE IF NOT EXISTS credential (
   client_id text PRIMARY KEY, system_code text NOT NULL REFERENCES system(code),
@@ -70,6 +76,28 @@ BEGIN RAISE EXCEPTION 'audit_log chỉ được ghi thêm'; END $$;
 DROP TRIGGER IF EXISTS audit_log_append_only ON audit_log;
 CREATE TRIGGER audit_log_append_only BEFORE UPDATE OR DELETE ON audit_log
   FOR EACH ROW EXECUTE FUNCTION audit_log_append_only();
+
+-- Quyền đọc của role dap_api_<tên> trên StarRocks: đúng các bảng/view có trong SQL bản đang phục vụ
+CREATE TABLE IF NOT EXISTS api_access (
+  api_name text NOT NULL REFERENCES api(name), obj text NOT NULL, kind text NOT NULL,
+  granted_by text NOT NULL, granted_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (api_name, obj));
+-- Nhóm LDAP chịu trách nhiệm API (không phải cá nhân) + kết quả kiểm định kỳ: nhóm còn đủ quyền đọc không
+ALTER TABLE api ADD COLUMN IF NOT EXISTS owner_group text;
+ALTER TABLE api ADD COLUMN IF NOT EXISTS owner_access text;
+ALTER TABLE api ADD COLUMN IF NOT EXISTS owner_access_detail text;
+ALTER TABLE api ADD COLUMN IF NOT EXISTS owner_access_at timestamptz;
+-- Nguồn của API khi đăng từ hệ thống khác (SSA: query đã lưu). source_sql = SQL gốc (còn giá trị cứng) lúc đăng,
+-- để SSA biết query đã sửa khác bản API chưa.
+ALTER TABLE api ADD COLUMN IF NOT EXISTS source_system text;
+ALTER TABLE api ADD COLUMN IF NOT EXISTS source_ref text;
+ALTER TABLE api ADD COLUMN IF NOT EXISTS source_url text;
+ALTER TABLE api ADD COLUMN IF NOT EXISTS source_sql text;
+CREATE INDEX IF NOT EXISTS api_source ON api (source_system, source_ref);
+-- Mỗi hệ thống gọi = một user StarRocks dap_sys_<mã>: các bảng/view user đó đang được SELECT (hợp các API đã cấp)
+CREATE TABLE IF NOT EXISTS system_access (
+  system_code text NOT NULL REFERENCES system(code), obj text NOT NULL, kind text NOT NULL,
+  granted_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (system_code, obj));
 
 CREATE TABLE IF NOT EXISTS usage_event (
   ts timestamptz NOT NULL, request_id text, system_code text, client_id text, api_name text,

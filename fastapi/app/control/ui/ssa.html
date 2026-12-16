@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SQL Editor · Self Service Analytic</title>
+  <link rel="stylesheet" href="/portal/static/ssa.css">
+</head>
+<body>
+  <!-- SSA trên PoC: SQL Editor chạy thật (query lưu trên server, chạy bằng danh tính StarRocks của người dùng) và
+       "Share as API" gọi control API của DAP. SSA thật gọi qua sqllab-be với bearer token của người dùng. -->
+  <div class="shell">
+    <div class="brand">
+      <span class="logo-mark"><i data-i="db"></i></span>
+      <div class="brand-text"><b>Self Service Analytic</b><small>DATALAKE · PoC</small></div>
+      <button class="icon-btn round" aria-label="Collapse sidebar"><i data-i="chevron-left"></i></button>
+    </div>
+
+    <header class="top">
+      <nav class="crumb" id="crumb" aria-label="Breadcrumb">Query <i data-i="chevron-right"></i> <b>SQL Editor</b></nav>
+      <div class="top-right">
+        <label class="search"><i data-i="search"></i><input placeholder="Search queries, tables, reports…" aria-label="Search"><kbd>Ctrl K</kbd></label>
+        <button class="icon-btn" aria-label="Toggle theme"><i data-i="moon"></i></button>
+        <button class="icon-btn" aria-label="Notifications"><i data-i="bell"></i></button>
+        <button class="user-chip" aria-label="Account"><span class="avatar" id="top-av"></span><b id="top-name"></b><i data-i="chevron-down"></i></button>
+      </div>
+    </header>
+
+    <aside class="side">
+      <nav class="side-nav" aria-label="Main navigation">
+        <div class="nav-h">Data workspace</div>
+        <a class="nav"><i data-i="grid"></i>Workspace</a>
+        <a class="nav"><i data-i="chart"></i>Reports</a>
+        <a class="nav"><i data-i="compass"></i>Data Discovery</a>
+        <div class="nav-h">Query</div>
+        <a class="nav on" href="#/" data-page="editor" aria-current="page"><i data-i="terminal"></i>SQL Editor</a>
+        <a class="nav" data-act="catalog"><i data-i="list-tree"></i>Catalog</a>
+        <a class="nav" data-act="queries"><i data-i="file"></i>Queries</a>
+        <a class="nav" data-act="history"><i data-i="history"></i>Query History</a>
+        <a class="nav" href="#/apis" data-page="apis" id="nav-apis" hidden><i data-i="share"></i>Shared APIs</a>
+        <div class="nav-h">Data</div>
+        <a class="nav"><i data-i="table"></i>My Data Table</a>
+        <a class="nav"><i data-i="plug"></i>Connections</a>
+        <a class="nav"><i data-i="branch"></i>Jobs &amp; Pipelines</a>
+        <a class="nav"><i data-i="cpu"></i>Compute</a>
+        <a class="nav"><i data-i="layers"></i>Spark &amp; Flink Apps</a>
+        <div class="nav-h">Admin</div>
+        <a class="nav"><i data-i="users"></i>Users</a>
+        <a class="nav" href="#/admin/api-access" data-page="api-access" id="nav-api-access" hidden><i data-i="key"></i>API Access</a>
+        <a class="nav"><i data-i="template"></i>Spark Templates</a>
+      </nav>
+      <div class="side-foot">
+        <span class="avatar dark" id="foot-av"></span>
+        <div class="who"><b id="foot-name"></b><small id="foot-sub"></small></div>
+        <button class="icon-btn" id="logout" aria-label="Sign out" title="Sign out"><i data-i="logout"></i></button>
+      </div>
+    </aside>
+
+    <main class="content" id="editor-view">
+      <section class="explorer card" aria-label="Workspace explorer">
+        <div class="ex-head">
+          <div class="seg" role="tablist"><button class="on" id="ex-ws"><i data-i="folder"></i>Workspace</button><button id="ex-cat"><i data-i="db"></i>Catalog</button></div>
+          <span class="grow"></span>
+          <button class="icon-btn" id="ex-refresh" aria-label="Refresh" title="Refresh"><i data-i="refresh"></i></button>
+          <button class="icon-btn" id="ex-collapse" aria-label="Collapse panel" title="Collapse panel"><i data-i="chevron-left"></i></button>
+        </div>
+        <label class="ex-search"><i data-i="search"></i><input id="ex-q" type="search" placeholder="Search workspace..." aria-label="Search workspace"></label>
+        <div class="tree" id="tree"></div>
+      </section>
+
+      <section class="editor card" aria-label="SQL editor">
+        <div class="tabs"><div class="tab-list" id="tabs" role="tablist"></div><button class="icon-btn add-tab" id="add-tab" aria-label="New query"><i data-i="plus"></i></button></div>
+        <div class="toolbar">
+          <span class="run-split">
+            <button class="run" id="run" title="Runs the selected text, or the whole editor"><i data-i="play"></i>Run <kbd>Ctrl ↵</kbd></button><button class="run-caret" id="run-caret" aria-label="Run options" aria-haspopup="menu"><i data-i="chevron-down"></i></button>
+            <div class="menu run-menu" id="run-menu" role="menu" hidden></div>
+          </span>
+          <button class="btn" id="save"><i data-i="save"></i>Save</button>
+          <span class="uses" id="uses"></span>
+          <button class="btn" id="save-as">Save as</button>
+          <button class="ghost" id="format"><i data-i="format"></i>Format</button>
+          <button class="ghost" id="history"><i data-i="history"></i>History</button>
+          <button class="ghost" id="export" disabled><i data-i="download"></i>Exports</button>
+          <span class="btn select static">Engine <b>StarRocks</b></span>
+          <label class="btn select">LIMIT <select id="limit" aria-label="Row limit"><option>100</option><option>500</option><option selected>1000</option><option>5000</option></select></label>
+          <div class="more"><button class="icon-btn" id="more" aria-haspopup="menu" aria-label="More actions"><i data-i="more"></i></button><div class="menu" id="menu" role="menu" hidden></div></div>
+        </div>
+        <div class="code">
+          <div class="gutter" id="gutter" aria-hidden="true"></div>
+          <div class="code-area">
+            <div class="curline" id="curline" aria-hidden="true"></div>
+            <pre class="hl" id="hl" aria-hidden="true"></pre>
+            <textarea id="sql" spellcheck="false" autocomplete="off" aria-label="SQL"></textarea>
+          </div>
+        </div>
+        <section class="results" id="results" aria-label="Results" hidden></section>
+        <div class="status"><span id="pos">Line 1, column 1</span><span id="kind"></span></div>
+      </section>
+    </main>
+    <main class="content admin" id="admin-view" hidden></main>
+  </div>
+  <button class="chat-fab" aria-label="Assistant"><i data-i="chat"></i><span class="dot"></span></button>
+  <div id="modal-root"></div>
+  <div id="toast-root" class="toast-root" aria-live="polite"></div>
+  <script src="/portal/static/ssa.js"></script>
+  <script src="/portal/static/ssa-admin.js"></script>
+  <script src="/portal/static/ssa-apis.js"></script>
+</body>
+</html>

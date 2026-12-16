@@ -4,13 +4,14 @@
 //   docker compose run --rm -e VIA=direct k6 run /scripts/api1.js            # gọi thẳng FastAPI, bỏ gateway
 //   docker compose run --rm -e VARY=1 k6 run /scripts/api1.js                # 60 tổ hợp tháng × tỉnh (cache ấm nhanh)
 //   docker compose run --rm -e VARY=2 k6 run /scripts/api1.js                # khoảng ngày ngẫu nhiên (~50k tổ hợp, gần như không trúng cache)
+//   docker compose run --rm -e VIA=dab -e VARY=2 k6 run /scripts/api1.js     # cùng truy vấn trên DAB (profile dab), không cache
 //
-// VIA: gateway | direct
+// VIA: gateway | direct | dab
 import http from 'k6/http';
 import { check } from 'k6';
 
 const VIA = __ENV.VIA || 'gateway';
-const BASE = VIA === 'direct' ? __ENV.DIRECT_URL : __ENV.GATEWAY_URL;
+const BASE = { direct: __ENV.DIRECT_URL, dab: __ENV.DAB_URL }[VIA] || __ENV.GATEWAY_URL;
 const VARY = __ENV.VARY || '0';
 
 const PROVINCES = ['Ha Noi', 'Ho Chi Minh', 'Da Nang', 'Hai Phong', 'Can Tho'];
@@ -20,6 +21,11 @@ function pad(n) { return String(n).padStart(2, '0'); }
 function iso(d) { return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`; }
 
 function path(from, to, province) {
+  if (VIA === 'dab') {
+    // DAB: OData $filter. Ngày phải viết dạng datetime: literal 2025-01-01 thành Edm.Date, MySqlConnector không nhận.
+    const f = `call_date ge ${from}T00:00:00Z and call_date le ${to}T00:00:00Z and province eq '${province}'`;
+    return `/api/kpi?$filter=${encodeURIComponent(f)}&$first=100`;
+  }
   return `/v1/kpi/daily-by-province?from_date=${from}&to_date=${to}&province=${encodeURIComponent(province)}`;
 }
 

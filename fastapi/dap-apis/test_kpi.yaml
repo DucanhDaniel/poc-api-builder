@@ -1,0 +1,39 @@
+# Data API Platform: test_kpi v1
+# Soạn: an.nguyen; đăng: an.nguyen lúc 2026-12-11 10:24 UTC
+name: test_kpi
+path: /v1/test/kpi
+group: tester
+owner: tester
+summary: sdfsfsdfdsf
+description: sdfsdfsdfsewfdfsefsdfsef
+timeout_sec: 60
+default_limit: 100
+max_limit: 1000
+date_range:
+- from_date
+- to_date
+max_date_range_days: 100
+cache_ttl_sec: 0
+resources:
+  max_concurrency: 1
+  dop: 1
+  mem_mb: 100
+params:
+  to_date:
+    type: date
+    required: true
+  province:
+    type: str
+  from_date:
+    type: date
+    required: true
+response:
+  province: str
+  call_date: date
+  total_calls: int
+sql: |
+  SELECT call_date, province, total_calls
+  FROM iceberg_catalog.telecom.cdr_daily
+  WHERE call_date BETWEEN :from_date AND :to_date
+    AND (:province IS NULL OR province = :province)
+  ORDER BY call_date, province

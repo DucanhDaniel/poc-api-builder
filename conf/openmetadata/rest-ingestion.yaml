@@ -2,7 +2,6 @@
 #   1. Lấy JWT của ingestion-bot: OM UI -> Settings -> Bots -> ingestion-bot, ghi vào OM_JWT_TOKEN trong .env
 #   2. OM_OPENAPI_URL theo phương án:
 #        fastapi: http://data-api:8080/openapi.json
-#        fusio:   http://fusio/system/generator/spec-openapi        (kèm OM_SERVICE_NAME=fusio_poc_api)
 #   3. docker compose run --rm om-ingest
 source:
   type: rest

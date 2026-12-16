@@ -1,5 +1,5 @@
--- View trong default_catalog đọc từ Iceberg catalog. Ban đầu làm cho DAB (đã gỡ); nay Fusio (connection
--- api_views) và catalog của Data API Platform (DAP_CATALOG_SCHEMAS) dùng.
+-- View trong default_catalog đọc từ Iceberg catalog. Ban đầu làm cho DAB; nay catalog của Data API Platform
+-- (DAP_CATALOG_SCHEMAS) và DAB (profile dab) dùng.
 CREATE DATABASE IF NOT EXISTS default_catalog.api_views;
 
 CREATE VIEW IF NOT EXISTS default_catalog.api_views.v_kpi_daily_by_province AS

@@ -1,0 +1,49 @@
+# Data API Platform: caller_usage v3
+# Soạn: binh.tran; đăng: binh.tran lúc 2026-12-11 07:51 UTC
+# Đặt trần tài nguyên {'max_concurrency': 2, 'dop': 1, 'mem_mb': 1024}
+name: caller_usage
+path: /v1/cdr/caller-usage
+group: analytics
+owner: team-de-telecom
+tags:
+- PII.Sensitive
+summary: Tổng sử dụng theo thuê bao trong khoảng ngày
+timeout_sec: 60
+default_limit: 100
+max_limit: 1000
+date_range:
+- from_date
+- to_date
+max_date_range_days: 366
+cache_ttl_sec: 600
+resources:
+  max_concurrency: 2
+  dop: 1
+  mem_mb: 1024
+params:
+  to_date:
+    type: date
+    required: true
+  from_date:
+    type: date
+    required: true
+  min_calls:
+    ge: 1
+    type: int
+    default: 1
+    description: Chỉ lấy thuê bao có số cuộc gọi ≥ giá trị này
+response:
+  active_days: int
+  total_calls: int
+  caller_msisdn: str
+  total_duration_sec: int
+sql: |
+  SELECT caller_msisdn,
+         COUNT(*)                  AS total_calls,
+         SUM(duration_sec)         AS total_duration_sec,
+         COUNT(DISTINCT call_date) AS active_days
+  FROM iceberg_catalog.telecom.cdr_detail
+  WHERE call_date BETWEEN :from_date AND :to_date
+  GROUP BY caller_msisdn
+  HAVING COUNT(*) >= :min_calls
+  ORDER BY total_calls DESC, caller_msisdn

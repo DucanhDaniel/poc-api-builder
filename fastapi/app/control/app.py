@@ -14,7 +14,7 @@ from fastapi import Depends, FastAPI, Request  # noqa: E402
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 
-from . import apis, audit, auth, db, jobs, policy, systems, usage  # noqa: E402
+from . import access, apis, audit, auth, db, jobs, policy, ssa, systems, usage  # noqa: E402
 from . import settings as S  # noqa: E402
 from .auth import User, current_user, require  # noqa: E402
 from .rt import http, redis  # noqa: E402
@@ -27,8 +27,11 @@ UI_DIR = Path(__file__).with_name("ui")
 async def lifespan(app: FastAPI):
     await db.pool.open(wait=True, timeout=60)
     await db.migrate()
+    await ssa.migrate()
     for ev in await apis.sync_from_files():
         log.info("Đối chiếu apis/: %s", ev)
+    for ev in await apis.provision_access():
+        log.info("Quyền đọc của API: %s", ev)
     log.info("Đối soát chính sách: %s", await policy.reconcile())
     tasks = jobs.start()
     yield
@@ -58,7 +61,7 @@ async def security_headers(request: Request, call_next):
 app.add_api_route("/portal/auth/login", auth.login, methods=["GET"])
 app.add_api_route("/portal/auth/callback", auth.callback, methods=["GET"])
 app.add_api_route("/portal/auth/logout", auth.logout, methods=["POST"])
-for r in (apis.router, systems.router, usage.router, audit.router):
+for r in (apis.router, systems.router, usage.router, audit.router, ssa.router):
     app.include_router(r)
 app.mount("/portal/static", StaticFiles(directory=UI_DIR), name="static")
 
@@ -67,7 +70,7 @@ app.mount("/portal/static", StaticFiles(directory=UI_DIR), name="static")
 async def me(user: User = Depends(current_user)) -> dict:
     return {**user.model_dump(), "permissions": sorted(p for p in auth.PERMS if user.can(p)),
             "public_api_url": S.PUBLIC_API_URL,
-            "token_url": S.TOKEN_URL}
+            "token_url": S.TOKEN_URL, "share_caps": S.SHARE_CAPS, "share_defaults": S.SHARE_DEFAULTS}
 
 
 @app.get("/portal/api/overview")
@@ -82,11 +85,16 @@ async def overview(user: User = Depends(require("api.read"))) -> dict:
         FROM api""")
     alerts = []
     for r in await db.fetch("SELECT name, health_detail FROM api WHERE status = 'published' AND health = 'error'"):
-        alerts.append({"level": "error", "text": f"API {r['name']} lỗi khi kiểm sức khỏe: {r['health_detail']}",
+        alerts.append({"level": "error", "text": f"{r['name']} failed its health check: {r['health_detail']}",
                        "link": f"#/apis/{r['name']}"})
+    for r in await db.fetch("SELECT name, owner_group, owner_access, owner_access_detail FROM api "
+                            "WHERE status = 'published' AND owner_access IN ('lost', 'unassigned')"):
+        text = (f"{r['name']}: owner group {r['owner_group']} has lost access to the data. Transfer ownership."
+                if r["owner_access"] == "lost" else f"{r['name']} has no owner group")
+        alerts.append({"level": "warn", "text": text, "link": f"#/apis/{r['name']}"})
     for r in await db.fetch("SELECT client_id, system_code, expires_at FROM credential WHERE status = 'expiring' "
                             "AND expires_at < now() + interval '3 days'"):
-        alerts.append({"level": "warn", "text": f"Credential {r['client_id']} hết hạn lúc {r['expires_at']:%d/%m %H:%M}",
+        alerts.append({"level": "warn", "text": f"Credential {r['client_id']} expires {r['expires_at']:%d %b %H:%M}",
                        "link": f"#/systems/{r['system_code']}"})
     for r in await db.fetch("""
             SELECT a.name, (SELECT count(DISTINCT u.system_code) FROM usage_event u WHERE u.api_name = a.name
@@ -94,15 +102,15 @@ async def overview(user: User = Depends(require("api.read"))) -> dict:
             FROM api a JOIN api_version v ON v.api_name = a.name AND v.state = 'published'
             WHERE a.status = 'published' AND v.spec->>'stability' = 'deprecated'"""):
         if r["callers"]:
-            alerts.append({"level": "warn", "text": f"API {r['name']} đã ngừng hỗ trợ nhưng còn "
-                                                    f"{r['callers']} hệ thống gọi trong 7 ngày",
+            alerts.append({"level": "warn", "text": f"{r['name']} is deprecated but was called by "
+                                                    f"{r['callers']} system(s) in the last 7 days",
                            "link": f"#/apis/{r['name']}"})
     rt = await apis.runtime_status(4)
     if not rt["reachable"]:
-        alerts.append({"level": "error", "text": f"Không hỏi được Data API: {rt['error']}", "link": "#/"})
+        alerts.append({"level": "error", "text": f"Data API unreachable: {rt['error']}", "link": "#/"})
     for pid, w in rt["workers"].items():
         if w.get("last_error"):
-            alerts.append({"level": "error", "text": f"Data API (worker {pid}) từ chối bộ YAML: {w['last_error']}",
+            alerts.append({"level": "error", "text": f"Data API worker {pid} rejected the API definitions: {w['last_error']}",
                            "link": "#/apis"})
     return {"counts": counts, "alerts": alerts}
 
@@ -119,12 +127,29 @@ async def index() -> FileResponse:
     return FileResponse(UI_DIR / "index.html", media_type="text/html; charset=utf-8")
 
 
+@app.get("/portal/ssa")
+async def ssa_page() -> FileResponse:
+    """SSA trên PoC: SQL Editor (lưu query, chạy SQL, Share as API) và Admin › API Access. Xem control/ssa.py."""
+    return FileResponse(UI_DIR / "ssa.html", media_type="text/html; charset=utf-8")
+
+
+@app.get("/portal/ssa-mock")
+async def ssa_mock() -> RedirectResponse:
+    return RedirectResponse("/portal/ssa")
+
+
 @app.get("/")
 async def root() -> RedirectResponse:
     return RedirectResponse("/portal/")
 
 
+@app.exception_handler(access.IdentityError)
+async def identity_error(request: Request, exc: access.IdentityError) -> JSONResponse:
+    # Không đăng nhập được StarRocks bằng danh tính người dùng: báo rõ, không phải lỗi máy chủ
+    return JSONResponse({"detail": str(exc)}, status_code=403)
+
+
 @app.exception_handler(Exception)
 async def unhandled(request: Request, exc: Exception) -> JSONResponse:
     log.exception("Lỗi không xử lý: %s %s", request.method, request.url.path)
-    return JSONResponse({"detail": "Lỗi máy chủ, xem log của dap-portal"}, status_code=500)
+    return JSONResponse({"detail": "Internal server error"}, status_code=500)

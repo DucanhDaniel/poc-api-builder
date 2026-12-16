@@ -28,7 +28,7 @@ class KeycloakAdmin:
         r = await http.post(f"{S.OIDC_INTERNAL}/token", data={"grant_type": "client_credentials"},
                             auth=(S.CONTROL_CLIENT_ID, S.CONTROL_CLIENT_SECRET))
         if r.status_code != 200:
-            raise KeycloakError(f"dap-control không lấy được token: HTTP {r.status_code}")
+            raise KeycloakError(f"dap-control could not obtain a token: HTTP {r.status_code}")
         d = r.json()
         self._token, self._exp = d["access_token"], time.time() + d.get("expires_in", 60)
         return self._token
@@ -46,17 +46,17 @@ class KeycloakAdmin:
         if not self._scope_id:
             r = await self._req("GET", "/client-scopes")
             if r.status_code != 200:
-                raise KeycloakError(f"Không đọc được client scope: HTTP {r.status_code}")
+                raise KeycloakError(f"Could not read client scopes: HTTP {r.status_code}")
             hit = [x["id"] for x in r.json() if x["name"] == S.AUDIENCE_SCOPE]
             if not hit:
-                raise KeycloakError(f"Thiếu client scope {S.AUDIENCE_SCOPE}: chạy docker compose run --rm dap-keycloak-init")
+                raise KeycloakError(f"Client scope {S.AUDIENCE_SCOPE} is missing. Run: docker compose run --rm dap-keycloak-init")
             self._scope_id = hit[0]
         return self._scope_id
 
     @staticmethod
     def _check(client_id: str) -> None:
         if not client_id.startswith(S.CRED_PREFIX):
-            raise KeycloakError(f"Từ chối thao tác trên client ngoài phạm vi: {client_id}")
+            raise KeycloakError(f"Refusing to modify client outside the managed prefix: {client_id}")
 
     async def create_client(self, client_id: str, description: str) -> tuple[str, str]:
         """Tạo client, trả (id nội bộ, secret). Secret chỉ đọc một lần ở đây để hiện cho quản trị."""
@@ -72,7 +72,7 @@ class KeycloakAdmin:
         }
         r = await self._req("POST", "/clients", json=body)
         if r.status_code != 201:
-            raise KeycloakError(f"Tạo client {client_id} lỗi: HTTP {r.status_code} {r.text[:200]}")
+            raise KeycloakError(f"Creating client {client_id} failed: HTTP {r.status_code} {r.text[:200]}")
         kc_id = r.headers["Location"].rstrip("/").rsplit("/", 1)[-1]
         # audience "dap-api": gắn client scope dùng chung (job dap-keycloak-init tạo). Keycloak không cho
         # manage-clients tự tạo protocol mapper -> control plane không tự chế được claim nào trong token.
@@ -80,13 +80,13 @@ class KeycloakAdmin:
             scope_id = await self._audience_scope_id()
             r = await self._req("PUT", f"/clients/{kc_id}/default-client-scopes/{scope_id}")
             if r.status_code not in (200, 204):
-                raise KeycloakError(f"Gắn scope audience cho {client_id} lỗi: HTTP {r.status_code}")
+                raise KeycloakError(f"Adding the audience scope to {client_id} failed: HTTP {r.status_code}")
         except Exception:
             await self._req("DELETE", f"/clients/{kc_id}")
             raise
         r = await self._req("GET", f"/clients/{kc_id}/client-secret")
         if r.status_code != 200:
-            raise KeycloakError(f"Đọc secret của {client_id} lỗi: HTTP {r.status_code}")
+            raise KeycloakError(f"Reading the secret of {client_id} failed: HTTP {r.status_code}")
         return kc_id, r.json()["value"]
 
     async def set_enabled(self, kc_id: str, client_id: str, enabled: bool) -> None:
@@ -100,13 +100,13 @@ class KeycloakAdmin:
         rep["enabled"] = enabled
         r = await self._req("PUT", f"/clients/{kc_id}", json=rep)
         if r.status_code not in (200, 204):
-            raise KeycloakError(f"Đổi trạng thái {client_id} lỗi: HTTP {r.status_code}")
+            raise KeycloakError(f"Updating {client_id} failed: HTTP {r.status_code}")
 
     async def delete_client(self, kc_id: str, client_id: str) -> None:
         self._check(client_id)
         r = await self._req("DELETE", f"/clients/{kc_id}")
         if r.status_code not in (204, 404):
-            raise KeycloakError(f"Xóa {client_id} lỗi: HTTP {r.status_code}")
+            raise KeycloakError(f"Deleting {client_id} failed: HTTP {r.status_code}")
 
 
 kc = KeycloakAdmin()

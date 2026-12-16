@@ -3,7 +3,7 @@
 import asyncio
 import logging
 
-from . import apis, audit, db, policy, usage
+from . import access, apis, audit, db, policy, usage
 from . import settings as S
 from .kc import KeycloakError, kc
 
@@ -40,6 +40,12 @@ async def _loop(name: str, interval: float, fn) -> None:
 
 
 async def _health() -> None:
+    # Đưa quyền user StarRocks của mọi hệ thống về đúng API được cấp (sửa lệch nếu lần cấp/thu trước lỗi)
+    for r in await db.fetch("SELECT code FROM system ORDER BY code"):
+        try:
+            await access.sync_system(r["code"], "system")
+        except Exception:  # noqa: BLE001
+            log.exception("Chưa đồng bộ được quyền StarRocks của hệ thống %s", r["code"])
     res = await apis.health_check()
     bad = [r for r in res if r["health"] == "error"]
     if bad:

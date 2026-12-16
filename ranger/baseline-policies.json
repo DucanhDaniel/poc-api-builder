@@ -1,0 +1,80 @@
+{
+  "_comment": [
+    "Policy nền của dịch vụ Ranger 'starrocks', chuyển 1:1 từ các GRANT native trong starrocks/init (04-security.sql, 05-dap-identity.sql, run.sh).",
+    "ranger-init chỉ TẠO policy chưa có (theo tên), không ghi đè: sau khi tạo, policy nền thuộc về người quản trị dữ liệu (sửa trên Ranger UI).",
+    "Policy cho user dap_sys_<mã> của từng hệ thống KHÔNG nằm ở đây: control plane DAP tự tạo (nhãn dap-managed).",
+    "Bảng có cột: thêm column=* để khớp cả kiểm quyền mức bảng lẫn mức cột.",
+    "merge_into: thêm policyItems vào policy có sẵn (cùng resource) thay vì tạo policy mới."
+  ],
+  "principals": {
+    "users": {
+      "api_reader": "profile fastapi: đọc view api_views và bảng telecom",
+      "om_reader": "OpenMetadata: thu thập metadata",
+      "data_viewer": "User xem dữ liệu chung",
+      "dap_grantor": "DAP control plane: tạo user StarRocks dap_sys_<mã> cho hệ thống gọi API"
+    }
+  },
+  "policies": [
+    {
+      "name": "nen: api_views - moi view",
+      "description": "Đọc mọi view trong api_views (lớp view phục vụ API). Từ GRANT SELECT ON ALL VIEWS IN DATABASE api_views.",
+      "policyLabels": ["baseline", "api_views"],
+      "resources": {"catalog": {"values": ["default_catalog"]}, "database": {"values": ["api_views"]}, "view": {"values": ["*"]}},
+      "policyItems": [{"groups": ["api-admins"], "users": ["api_reader", "data_viewer"], "accesses": [{"type": "select", "isAllowed": true}]}]
+    },
+    {
+      "name": "nen: api_views.v_kpi_daily_by_province",
+      "description": "Số liệu KPI tổng hợp theo tỉnh: data-engineers đọc được (không đọc view chi tiết cuộc gọi).",
+      "policyLabels": ["baseline", "api_views"],
+      "resources": {"catalog": {"values": ["default_catalog"]}, "database": {"values": ["api_views"]}, "view": {"values": ["v_kpi_daily_by_province"]}},
+      "policyItems": [{"groups": ["data-engineers"], "accesses": [{"type": "select", "isAllowed": true}]}]
+    },
+    {
+      "name": "nen: iceberg_catalog - usage",
+      "description": "Được dùng catalog iceberg_catalog (SET CATALOG, liệt kê database).",
+      "policyLabels": ["baseline", "iceberg_catalog"],
+      "resources": {"catalog": {"values": ["iceberg_catalog"]}},
+      "policyItems": [{"groups": ["api-admins", "data-engineers"], "users": ["api_reader", "om_reader", "data_viewer"], "accesses": [{"type": "usage", "isAllowed": true}]}]
+    },
+    {
+      "name": "nen: iceberg telecom - moi bang",
+      "description": "Mọi bảng telecom trên Iceberg, kể cả chi tiết cuộc gọi có số thuê bao (cdr_detail): chỉ api-admins và user dịch vụ đọc.",
+      "policyLabels": ["baseline", "iceberg_catalog", "pii"],
+      "resources": {"catalog": {"values": ["iceberg_catalog"]}, "database": {"values": ["telecom"]}, "table": {"values": ["*"]}, "column": {"values": ["*"]}},
+      "policyItems": [{"groups": ["api-admins"], "users": ["api_reader", "om_reader", "data_viewer"], "accesses": [{"type": "select", "isAllowed": true}]}]
+    },
+    {
+      "name": "nen: iceberg telecom.cdr_daily",
+      "description": "Số liệu cuộc gọi tổng hợp theo ngày: data-engineers đọc được.",
+      "policyLabels": ["baseline", "iceberg_catalog"],
+      "resources": {"catalog": {"values": ["iceberg_catalog"]}, "database": {"values": ["telecom"]}, "table": {"values": ["cdr_daily"]}, "column": {"values": ["*"]}},
+      "policyItems": [{"groups": ["data-engineers"], "accesses": [{"type": "select", "isAllowed": true}]}]
+    },
+    {
+      "name": "nen: xmon - moi bang",
+      "description": "Mọi bảng giám sát mạng trong xmon (demo SSA): api-admins đọc.",
+      "policyLabels": ["baseline", "xmon"],
+      "resources": {"catalog": {"values": ["default_catalog"]}, "database": {"values": ["xmon"]}, "table": {"values": ["*"]}, "column": {"values": ["*"]}},
+      "policyItems": [{"groups": ["api-admins"], "accesses": [{"type": "select", "isAllowed": true}]}]
+    },
+    {
+      "name": "nen: xmon.sip_ebs_mapping",
+      "description": "Bảng ánh xạ SIP/EBS (query 'check gpon' của SSA): data-engineers đọc.",
+      "policyLabels": ["baseline", "xmon"],
+      "resources": {"catalog": {"values": ["default_catalog"]}, "database": {"values": ["xmon"]}, "table": {"values": ["sip_ebs_mapping"]}, "column": {"values": ["*"]}},
+      "policyItems": [{"groups": ["data-engineers"], "accesses": [{"type": "select", "isAllowed": true}]}]
+    },
+    {
+      "name": "nen: information_schema",
+      "description": "Mọi user đọc information_schema (như phân quyền native của StarRocks). Với Ranger, information_schema bị kiểm như database thường: thiếu policy này thì portal/SSA không đọc được metadata bảng.",
+      "policyLabels": ["baseline"],
+      "resources": {"catalog": {"values": ["default_catalog"]}, "database": {"values": ["information_schema"]}, "table": {"values": ["*"]}, "column": {"values": ["*"]}},
+      "policyItems": [{"groups": ["public"], "accesses": [{"type": "select", "isAllowed": true}]}]
+    },
+    {
+      "_comment": "Resource system=* đã có policy mặc định 'all - system' (Ranger không cho hai policy trùng resource): thêm item vào đó. dap_grantor tạo/đổi mật khẩu user dap_sys_<mã> và gán role dap_systems (resource group), không có quyền dữ liệu.",
+      "merge_into": "all - system",
+      "policyItems": [{"users": ["dap_grantor"], "accesses": [{"type": "grant", "isAllowed": true}]}]
+    }
+  ]
+}

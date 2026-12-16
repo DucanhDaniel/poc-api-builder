@@ -162,7 +162,7 @@ EOF
     user_entry cuong.le   "Văn Cường" "Lê"     "Data Analyst"
     user_entry dung.pham  "Thị Dung"  "Phạm"   "Thực tập sinh"
     user_entry em.vo      "Thị Em"    "Võ"     "Data Engineer (mới vào)"
-    group_entry api-admins     "Quản trị Fusio (role Backend/Administrator)" an.nguyen
+    group_entry api-admins     "Quản trị Data API Platform" an.nguyen
     group_entry data-engineers "Tạo và sửa Data API"                         an.nguyen binh.tran em.vo
     group_entry api-consumers  "Chỉ gọi Data API"                            binh.tran cuong.le
   } > /tmp/data.ldif

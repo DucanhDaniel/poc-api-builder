@@ -42,5 +42,48 @@ DATA_API_URL = os.getenv("DATA_API_URL", "http://dap-api:8080")
 API_DIR = Path(os.getenv("API_DIR", "/app/apis"))
 HISTORY_DIR = Path(os.getenv("HISTORY_DIR", "/app/apis-history"))
 PUBLISH_WAIT_SEC = float(os.getenv("DAP_PUBLISH_WAIT_SEC", "30"))
+# Bộ YAML đang phục vụ: dir = ghi file vào API_DIR; git = commit lên Gitea, git-sync kéo về cho Data API (store.py)
+API_STORE = os.getenv("DAP_API_STORE", "dir")
+GIT_URL = os.getenv("DAP_GIT_URL", "http://gitea:3000").rstrip("/")
+GIT_PUBLIC_URL = os.getenv("DAP_GIT_PUBLIC_URL", "").rstrip("/")      # link "xem trên Git" trong SSA
+GIT_REPO = os.getenv("DAP_GIT_REPO", "dap/dap-apis")
+GIT_BRANCH = os.getenv("DAP_GIT_BRANCH", "main")
+GIT_USER = os.getenv("DAP_GIT_USER", "dap-bot")
+GIT_PASSWORD = os.getenv("DAP_GIT_PASSWORD", "")
+GIT_COMMITTER_EMAIL = os.getenv("DAP_GIT_COMMITTER_EMAIL", "dap-bot@poc.local")
 HEALTH_INTERVAL_SEC = int(os.getenv("DAP_HEALTH_INTERVAL_SEC", "600"))
 USAGE_RETENTION_DAYS = int(os.getenv("DAP_USAGE_RETENTION_DAYS", "14"))
+
+# Quyền đọc dữ liệu của API (access.py). User StarRocks của control plane:
+RUNNER_USER = os.getenv("STARROCKS_USER", "dap_runner")              # chạy API (role dap_api_* được gán cho user này)
+GRANTOR_USER = os.getenv("DAP_GRANTOR_USER", "dap_grantor")          # tạo role dap_api_*, cấp/thu SELECT
+GRANTOR_PASSWORD = os.getenv("DAP_GRANTOR_PASSWORD", "")
+PROBE_USER = os.getenv("DAP_PROBE_USER", "dap_probe")                # kiểm quyền nhóm sở hữu (SET ROLE grp_*)
+PROBE_PASSWORD = os.getenv("DAP_PROBE_PASSWORD", "")
+GROUP_ROLE_PREFIX = os.getenv("DAP_GROUP_ROLE_PREFIX", "grp_")        # nhóm LDAP data-engineers -> role grp_data_engineers
+# Token người dùng mà SSA (hoặc client khác) chuyển sang qua Authorization: Bearer phải có audience này
+USER_TOKEN_AUDIENCE = os.getenv("DAP_USER_TOKEN_AUDIENCE", "dap-portal")
+# Soạn/chạy thử/đăng bằng danh tính người dùng (user JWT của StarRocks). false: chạy bằng dap_runner như trước.
+USER_IDENTITY = os.getenv("DAP_USER_IDENTITY", "true").lower() in ("1", "true", "yes")
+# Nhóm sở hữu mặc định (khi người đăng không chọn, và khi nhận API cũ chưa có chủ): thử theo thứ tự này
+OWNER_GROUP_CANDIDATES = [g.strip() for g in os.getenv(
+    "DAP_OWNER_GROUP_CANDIDATES", f"{ROLE_GROUPS['engineer']},{ROLE_GROUPS['admin']}").split(",") if g.strip()]
+# Trần tài nguyên người share (không có api.publish) được tự đặt cho API; cao hơn phải nhờ quản trị SSA.
+# DEFAULT: giá trị điền sẵn trong hộp thoại Share as API.
+SHARE_CAPS = {"max_concurrency": int(os.getenv("DAP_SHARE_MAX_CONCURRENCY", "10")),
+              "timeout_sec": int(os.getenv("DAP_SHARE_MAX_TIMEOUT_SEC", "120")),
+              "mem_mb": int(os.getenv("DAP_SHARE_MAX_MEM_MB", "4096")),
+              "dop": int(os.getenv("DAP_SHARE_MAX_DOP", "4"))}
+SHARE_DEFAULTS = {"max_concurrency": int(os.getenv("DAP_SHARE_DEFAULT_CONCURRENCY", "5")), "timeout_sec": 60}
+SYSTEM_ROLE = os.getenv("DAP_SYSTEM_ROLE", "dap_systems")              # role chung của mọi user hệ thống (phân loại resource group)
+GRANT_PROPAGATION_SEC = float(os.getenv("DAP_GRANT_PROPAGATION_SEC", "0"))  # Ranger: chờ plugin tải policy mới (vd 35)
+# Ai cưỡng chế quyền đọc trên StarRocks:
+#   native  GRANT/REVOKE của StarRocks (role grp_* cho nhóm, dap_probe SET ROLE để dò quyền nhóm)
+#   ranger  policy Apache Ranger (FE chạy access_control=ranger): DAP ghi policy "dap: <đối tượng>" qua REST,
+#           dò quyền nhóm bằng user dap_probe_<nhóm> (thuộc đúng nhóm đó qua group provider của FE)
+ACCESS_BACKEND = os.getenv("DAP_ACCESS_BACKEND", "native").lower()
+PROBE_USER_PREFIX = os.getenv("DAP_PROBE_USER_PREFIX", "dap_probe_")
+# StarRocks + Ranger KHÔNG kiểm SELECT trên view ở 3.5.x (mọi bản), 4.0 < 4.0.16, 4.1 < 4.1.6 (ColumnPrivilege chỉ kiểm
+# cột của bảng được quét; view bị inline nên không có gì để kiểm). Trên các bản đó DAP không cho đăng API đọc view:
+# chạy thử bằng danh tính người đăng không chứng minh được gì. auto = theo phiên bản; true/false = ép.
+RANGER_VIEW_CHECK = os.getenv("DAP_RANGER_VIEW_CHECK", "auto").lower()

@@ -1,3 +1,5 @@
 .env
 tls\ca.crt
 .env.example
+# Bản sao lưu volume (StarRocks trước khi nâng cấp)
+.backup/

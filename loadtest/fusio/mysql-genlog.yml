@@ -1,5 +1,0 @@
-# Tạm bật general log để xem từng câu SQL Fusio chạy cho 1 request (user fusio không có quyền SET GLOBAL)
-services:
-  fusio-mysql:
-    command: ["--innodb-buffer-pool-size=64M", "--performance-schema=OFF", "--log-bin-trust-function-creators=ON",
-              "--general-log=ON", "--general-log-file=/tmp/general.log"]

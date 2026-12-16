@@ -1,8 +1,8 @@
--- User dùng chung cho Data API (FastAPI, Fusio, Data API Platform): chỉ SELECT, gắn resource group riêng.
+-- User dùng chung cho Data API (FastAPI, Data API Platform): chỉ SELECT, gắn resource group riêng.
 CREATE USER IF NOT EXISTS 'api_reader'@'%' IDENTIFIED BY '__API_READER_PASSWORD__';
 ALTER USER 'api_reader'@'%' IDENTIFIED BY '__API_READER_PASSWORD__';
 
--- View trong default_catalog.api_views (Fusio, catalog của Data API Platform)
+-- View trong default_catalog.api_views (catalog của Data API Platform)
 GRANT SELECT ON ALL VIEWS IN DATABASE api_views TO USER 'api_reader'@'%';
 
 -- Bảng Iceberg (FastAPI đọc thẳng 3 cấp iceberg_catalog.telecom.*)

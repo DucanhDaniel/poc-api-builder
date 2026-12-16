@@ -113,7 +113,7 @@ async def list_apis() -> dict:
                 d = {}
             first = text.splitlines()[0] if text else ""
             out.append({"file": fname, "name": d.get("name"), "path": d.get("path"), "summary": d.get("summary"),
-                        "group": d.get("group"), "origin": first[2:] if first.startswith("# Tạo/sửa") else "file"})
+                        "group": d.get("group"), "origin": first[2:] if first.startswith(("# Tạo/sửa", "# Edited in")) else "file"})
         return out
 
     return {"published": summarize(API_DIR), "drafts": summarize(DRAFT_DIR), "live": await _live_status()}

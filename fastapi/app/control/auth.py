@@ -5,6 +5,10 @@
 - Mỗi 5 phút, phiên được kiểm lại với Keycloak bằng refresh token: user bị khóa, bị đăng xuất khỏi Keycloak hoặc
   bị rút khỏi nhóm LDAP thì mất quyền ở lần kiểm kế tiếp (không phải chờ token hết hạn 2 ngày như Fusio).
 - Request ghi (POST/PUT/PATCH/DELETE) phải kèm header X-CSRF-Token khớp với phiên.
+- Hệ thống tích hợp (SSA) gọi thay mặt người dùng: gửi token của chính người đó ở Authorization: Bearer (aud
+  dap-portal). Không có phiên, không cần CSRF; vai trò vẫn lấy theo nhóm LDAP trong token.
+- Phiên giữ access token của người dùng (làm mới bằng refresh token khi sắp hết hạn): control plane dùng token này
+  đăng nhập StarRocks bằng đúng danh tính người dùng khi soạn, chạy thử, đăng API.
 """
 
 import base64
@@ -17,7 +21,7 @@ from typing import Optional
 
 from fastapi import Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.guard import Deny, verify_jwt
 
@@ -32,7 +36,8 @@ PERMS: dict[str, set[str]] = {
     "api.edit": {"admin", "engineer"},
     "api.publish": {"admin"},       # rollback, ngừng hỗ trợ, gỡ (đăng bản mới chỉ cần api.edit)
     "system.read": {"admin", "engineer"},
-    "system.manage": {"admin"},
+    "system.manage": {"admin"},     # tạo, sửa, tạm dừng hệ thống, credential, hạn mức chung
+    "api.grant": {"admin"},         # mở API cho hệ thống: gán/rút API, hạn mức riêng từng API
     "usage.read": {"admin", "engineer"},
     "audit.read": {"admin"},
 }
@@ -44,15 +49,26 @@ class User(BaseModel):
     name: str = ""
     email: str = ""
     roles: list[str]
+    groups: list[str] = []
     csrf: str = ""
+    via: str = "portal"                    # portal (phiên SSO) | bearer (hệ thống tích hợp chuyển token sang)
+    token: str = Field("", exclude=True)   # access token của người dùng: KHÔNG trả ra API, KHÔNG ghi log
 
     def can(self, perm: str) -> bool:
         return bool(set(self.roles) & PERMS[perm])
 
 
+def clean_groups(groups: list[str] | None) -> list[str]:
+    return sorted({g.lstrip("/") for g in (groups or [])})
+
+
 def roles_from_groups(groups: list[str] | None) -> list[str]:
-    groups = [g.lstrip("/") for g in (groups or [])]
+    groups = clean_groups(groups)
     return sorted(r for r, g in S.ROLE_GROUPS.items() if g in groups)
+
+
+def _access(tok: dict) -> dict:
+    return {"at": tok.get("access_token", ""), "at_exp": time.time() + int(tok.get("expires_in", 60))}
 
 
 def _b64url(b: bytes) -> str:
@@ -75,7 +91,7 @@ async def login(request: Request, next: str = "/portal/") -> RedirectResponse:
 def _page(title: str, message: str, status: int) -> HTMLResponse:
     html = (f"<!doctype html><meta charset=utf-8><title>{title}</title>"
             "<body style='font-family:system-ui;max-width:560px;margin:80px auto;color:#1f2937'>"
-            f"<h2>{title}</h2><p>{message}</p><p><a href='/portal/auth/login'>Đăng nhập lại</a></p></body>")
+            f"<h2>{title}</h2><p>{message}</p><p><a href='/portal/auth/login'>Sign in again</a></p></body>")
     return HTMLResponse(html, status_code=status)
 
 
@@ -90,28 +106,28 @@ async def callback(request: Request, code: str = "", state: str = "", error: str
     from . import audit  # tránh import vòng
 
     if error:
-        return _page("Không đăng nhập được", f"Keycloak trả lỗi: {error}", 401)
+        return _page("Sign-in failed", f"Keycloak returned an error: {error}", 401)
     raw = await redis.getdel(f"dap:oidc:{state}") if state else None
     if not raw:
-        return _page("Phiên đăng nhập đã hết hạn", "Bắt đầu đăng nhập lại.", 400)
+        return _page("Sign-in session expired", "Please sign in again.", 400)
     pending = json.loads(raw)
     r = await http.post(f"{S.OIDC_INTERNAL}/token", auth=(S.PORTAL_CLIENT_ID, S.PORTAL_CLIENT_SECRET), data={
         "grant_type": "authorization_code", "code": code, "code_verifier": pending["v"],
         "redirect_uri": f"{S.PORTAL_URL}/portal/auth/callback"})
     if r.status_code != 200:
-        return _page("Không đăng nhập được", f"Đổi code lấy token lỗi (HTTP {r.status_code}).", 401)
+        return _page("Sign-in failed", f"Token exchange failed with HTTP {r.status_code}.", 401)
     tok = r.json()
     try:
         claims = await _verify_id_token(tok["id_token"], pending["n"])
     except Deny as d:
-        return _page("Không đăng nhập được", d.message, 401)
+        return _page("Sign-in failed", d.message, 401)
     username = claims.get("preferred_username") or claims["sub"]
     roles = roles_from_groups(claims.get("groups"))
     if not roles:
         await audit.write(username, "auth.denied", "user", username,
                           {"groups": claims.get("groups", [])}, request)
-        return _page("Không có quyền vào portal",
-                     f"Tài khoản <b>{username}</b> không thuộc nhóm {' hoặc '.join(S.ROLE_GROUPS.values())}.", 403)
+        return _page("Access denied",
+                     f"Account <b>{username}</b> is not a member of {' or '.join(S.ROLE_GROUPS.values())}.", 403)
     await db.execute(
         "INSERT INTO app_user (sub, username, name, email, roles, last_login) VALUES (%s, %s, %s, %s, %s, now()) "
         "ON CONFLICT (sub) DO UPDATE SET username = EXCLUDED.username, name = EXCLUDED.name, "
@@ -120,8 +136,9 @@ async def callback(request: Request, code: str = "", state: str = "", error: str
     sid = secrets.token_urlsafe(32)
     now = time.time()
     session = {"sub": claims["sub"], "username": username, "name": claims.get("name", ""),
-               "email": claims.get("email", ""), "roles": roles, "csrf": secrets.token_urlsafe(24),
-               "rt": tok.get("refresh_token"), "idt": tok["id_token"], "created": now, "checked": now}
+               "email": claims.get("email", ""), "roles": roles, "groups": clean_groups(claims.get("groups")),
+               "csrf": secrets.token_urlsafe(24), "rt": tok.get("refresh_token"), "idt": tok["id_token"],
+               "created": now, "checked": now, **_access(tok)}
     await redis.set(f"dap:sess:{sid}", json.dumps(session), ex=S.SESSION_IDLE_SEC)
     await audit.write(User(**session), "auth.login", "user", username, {"roles": roles}, request)
     resp = RedirectResponse(pending.get("next") or "/portal/", status_code=302)
@@ -146,7 +163,8 @@ async def _recheck(session: dict) -> Optional[dict]:
     roles = roles_from_groups(claims.get("groups"))
     if not roles:
         return None
-    session.update(rt=tok.get("refresh_token", session["rt"]), idt=tok["id_token"], roles=roles, checked=time.time())
+    session.update(rt=tok.get("refresh_token", session["rt"]), idt=tok["id_token"], roles=roles,
+                   groups=clean_groups(claims.get("groups")), checked=time.time(), **_access(tok))
     return session
 
 
@@ -158,40 +176,60 @@ async def _load_session(request: Request) -> tuple[Optional[str], Optional[dict]
     return sid, (json.loads(raw) if raw else None)
 
 
+async def _bearer_user(request: Request, token: str) -> User:
+    """Token người dùng do hệ thống tích hợp (SSA) chuyển sang. Kiểm chữ ký, issuer, hạn, audience dap-portal."""
+    try:
+        claims = await verify_jwt(jwks, token, S.USER_TOKEN_AUDIENCE, S.ISSUER, typ="Bearer")
+    except Deny as d:
+        raise HTTPException(d.status if d.status in (401, 503) else 401, d.message) from None
+    username = claims.get("preferred_username") or claims["sub"]
+    groups = clean_groups(claims.get("groups"))
+    roles = roles_from_groups(groups)
+    if not roles:
+        raise HTTPException(403, f"Account {username} is not a member of {' or '.join(S.ROLE_GROUPS.values())}")
+    return User(sub=claims["sub"], username=username, name=claims.get("name", ""), email=claims.get("email", ""),
+                roles=roles, groups=groups, via=f"bearer:{claims.get('azp', '?')}", token=token)
+
+
 async def current_user(request: Request) -> User:
+    authz = request.headers.get("authorization", "")
+    if authz[:7].lower() == "bearer ":
+        return await _bearer_user(request, authz[7:].strip())
     sid, session = await _load_session(request)
     if not session:
-        raise HTTPException(401, "Chưa đăng nhập hoặc phiên đã hết hạn")
+        raise HTTPException(401, "Not signed in or session expired")
     now = time.time()
     if now - session["created"] > S.SESSION_MAX_SEC:
         await redis.delete(f"dap:sess:{sid}")
-        raise HTTPException(401, "Phiên đã hết hạn, đăng nhập lại")
-    if now - session["checked"] > S.SESSION_RECHECK_SEC:
+        raise HTTPException(401, "Session expired. Sign in again.")
+    # Access token sắp hết hạn (hoặc phiên cũ chưa có) -> làm mới luôn, như một lần kiểm lại với Keycloak
+    if now - session["checked"] > S.SESSION_RECHECK_SEC or session.get("at_exp", 0) - now < 60:
         before = list(session["roles"])
         session = await _recheck(session)
         if session is None:
             from . import audit
             await redis.delete(f"dap:sess:{sid}")
             await audit.write("system", "auth.session_revoked", "session", sid[:8],
-                              {"reason": "Keycloak từ chối refresh hoặc user không còn trong nhóm"}, request)
-            raise HTTPException(401, "Phiên bị thu hồi: tài khoản bị khóa, đăng xuất ở SSO hoặc mất quyền")
+                              {"reason": "Keycloak refused the refresh or the user left the group"}, request)
+            raise HTTPException(401, "Session revoked: account disabled, signed out of SSO, or access removed")
         if session["roles"] != before:
             from . import audit
             await audit.write(session["username"], "auth.roles_changed", "user", session["username"],
                               {"before": before, "after": session["roles"]}, request)
     await redis.set(f"dap:sess:{sid}", json.dumps(session), ex=S.SESSION_IDLE_SEC)  # gia hạn nhàn rỗi
-    user = User(**{k: session[k] for k in ("sub", "username", "name", "email", "roles", "csrf")})
+    user = User(**{k: session[k] for k in ("sub", "username", "name", "email", "roles", "csrf")},
+                groups=session.get("groups", []), token=session.get("at", ""))
     if request.method not in ("GET", "HEAD", "OPTIONS"):
         sent = request.headers.get("x-csrf-token", "")
         if not secrets.compare_digest(sent, user.csrf):
-            raise HTTPException(403, "Thiếu hoặc sai X-CSRF-Token")
+            raise HTTPException(403, "Missing or invalid X-CSRF-Token")
     return user
 
 
 def require(perm: str):
     async def dep(user: User = Depends(current_user)) -> User:
         if not user.can(perm):
-            raise HTTPException(403, f"Vai trò {', '.join(user.roles)} không có quyền {perm}")
+            raise HTTPException(403, f"Role {', '.join(user.roles)} lacks permission {perm}")
         return user
     return dep
 

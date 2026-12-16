@@ -1,6 +1,7 @@
 """Đẩy chính sách từ Postgres (nguồn sự thật) xuống Redis (Data API đọc mỗi request).
 
-Một khoá cho mỗi credential: dap:client:<client_id> -> {sys, st, apis, rpm, burst, conc, quota, ips, exp, nbf}.
+Một khoá cho mỗi credential: dap:client:<client_id> -> {sys, st, apis, rpm, burst, conc, quota, ips, exp, nbf, lim}
+(lim: hạn mức riêng trên từng API, {api: {rpm, burst, conc, quota}}, chỉ có khi đặt).
 Ghi trong một MULTI nên Data API không bao giờ thấy chính sách nửa cũ nửa mới của một hệ thống.
 Đối soát toàn bộ lúc khởi động và mỗi phút: Redis mất dữ liệu hay bị sửa tay thì tự lành; khoá lạ bị xóa.
 """
@@ -19,9 +20,14 @@ async def _build(code: str) -> dict[str, tuple[dict, int | None]]:
     sysrow = await db.fetchrow("SELECT * FROM system WHERE code = %s", code)
     if not sysrow:
         return {}
-    apis = [r["api_name"] for r in await db.fetch(
-        "SELECT g.api_name FROM system_grant g JOIN api a ON a.name = g.api_name "
-        "WHERE g.system_code = %s AND a.status = 'published' ORDER BY 1", code)]
+    grants = await db.fetch(
+        "SELECT g.api_name, g.rate_per_min, g.burst, g.concurrency, g.daily_quota FROM system_grant g "
+        "JOIN api a ON a.name = g.api_name WHERE g.system_code = %s AND a.status = 'published' ORDER BY 1", code)
+    apis = [g["api_name"] for g in grants]
+    # Hạn mức riêng trên từng API (chỉ API có đặt): {api: {rpm, burst, conc, quota}}
+    lim = {g["api_name"]: {k: v for k, v in (("rpm", g["rate_per_min"]), ("burst", g["burst"]),
+                                             ("conc", g["concurrency"]), ("quota", g["daily_quota"])) if v}
+           for g in grants if g["rate_per_min"] or g["concurrency"] or g["daily_quota"]}
     out: dict[str, tuple[dict, int | None]] = {}
     for c in await db.fetch("SELECT * FROM credential WHERE system_code = %s", code):
         if c["status"] == "revoked":
@@ -32,6 +38,8 @@ async def _build(code: str) -> dict[str, tuple[dict, int | None]]:
             st, ttl = "active", None
         p = {"sys": code, "st": st, "apis": apis, "rpm": sysrow["rate_per_min"], "burst": sysrow["burst"],
              "conc": sysrow["concurrency"], "quota": sysrow["daily_quota"], "ips": list(sysrow["ip_allow"] or [])}
+        if lim:
+            p["lim"] = lim
         if c["expires_at"] and c["status"] != "revoked":
             p["exp"] = int(c["expires_at"].timestamp())
         if sysrow["tokens_not_before"]:

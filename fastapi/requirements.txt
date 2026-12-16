@@ -2,9 +2,13 @@ fastapi==0.115.6
 uvicorn[standard]==0.34.0
 pydantic==2.10.4
 PyYAML==6.0.2
-mysql-connector-python==8.4.0
+mysql-connector-python==9.7.0   # >= 9.1: plugin authentication_openid_connect_client (user JWT của StarRocks)
 redis==5.2.1
 # Data API Platform (profile dap): xác thực JWT, control plane
 PyJWT[crypto]==2.10.1
 httpx==0.28.1
 psycopg[binary,pool]==3.2.13
+# Tách bảng/view mà SQL của API đọc (cấp quyền đúng các đối tượng đó cho role dap_api_*)
+sqlglot==30.21.0
+# Profile ranger: đồng bộ user/nhóm LDAP sang Ranger (thay ranger-usersync ở PoC)
+ldap3==2.9.1

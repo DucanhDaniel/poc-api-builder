@@ -1,7 +1,0 @@
-Fusio {{ .Chart.AppVersion }}: {{ .Values.web.replicas }} pod web + {{ ternary "1 pod worker" "không worker" .Values.worker.enabled }}.
-
-Giao diện backend: {{ .Values.publicUrl }}/apps/fusio  (user {{ .Values.backendUser.username }})
-Thử nhanh không cần ingress:
-  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "fusio.fullname" . }} 8071:{{ .Values.service.port }}
-
-API mới/sửa có hiệu lực trên mọi pod sau tối đa {{ .Values.cacheTtlSeconds }} giây (cacheTtlSeconds).
