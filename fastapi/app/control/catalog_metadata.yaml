@@ -1,0 +1,86 @@
+# Mô tả bảng / cột cho danh mục API của SSA.
+# Production: lấy từ OpenMetadata (bảng, cột, mô tả, chủ sở hữu, tag do data steward nhập). PoC không chạy OpenMetadata
+# nên ghi tay ở đây, đúng các trường OpenMetadata có: description, owner, tier, tags, columns[name, dataType,
+# description]. Thêm `example` cho cột để danh mục sinh ví dụ response (không bao giờ lấy dữ liệu thật).
+# Khóa = <catalog>.<database>.<bảng>, viết thường, như DAPI ghi trong api_access.
+
+tables:
+  iceberg_catalog.telecom.cdr_detail:
+    description: >-
+      Call detail records: one row per call made on the network, loaded hourly from the mediation system.
+      Contains subscriber numbers, so it is classified as personal data.
+    owner: Network Data team
+    tier: Tier 1
+    tags: [PII.Sensitive, Domain.Telecom]
+    columns:
+      - {name: call_id, dataType: BIGINT, description: Unique identifier of the call, example: 900001}
+      - {name: call_time, dataType: DATETIME, description: Time the call started (Asia/Ho_Chi_Minh), example: "2026-07-23T08:15:42"}
+      - {name: province, dataType: VARCHAR(64), description: Province of the cell that served the caller, example: Ha Noi}
+      - {name: caller_msisdn, dataType: VARCHAR(16), description: Caller phone number (MSISDN), example: "84912345678"}
+      - {name: callee_msisdn, dataType: VARCHAR(16), description: Called phone number (MSISDN), example: "84987654321"}
+      - {name: duration_sec, dataType: INT, description: Call duration in seconds, example: 125}
+      - {name: call_type, dataType: VARCHAR(8), description: "Call type: VOICE, SMS or DATA", example: VOICE}
+      - {name: call_date, dataType: DATE, description: Day of the call; partition column, example: "2026-07-23"}
+
+  iceberg_catalog.telecom.cdr_daily:
+    description: >-
+      Daily call totals per province, aggregated from cdr_detail every night. No subscriber data.
+    owner: Network Data team
+    tier: Tier 2
+    tags: [Domain.Telecom, KPI]
+    columns:
+      - {name: province, dataType: VARCHAR(64), description: Province, example: Ha Noi}
+      - {name: total_calls, dataType: BIGINT, description: Number of calls that day, example: 15230}
+      - {name: total_duration_sec, dataType: BIGINT, description: Total call duration that day in seconds, example: 1842300}
+      - {name: call_date, dataType: DATE, description: Day; partition column, example: "2026-07-23"}
+
+  default_catalog.xmon.sip_ebs_mapping:
+    description: >-
+      SIP to EBS call state mapping used by network monitoring (xMon): final state of each call and which side
+      terminated it.
+    owner: Network Operations
+    tier: Tier 2
+    tags: [Domain.Monitoring]
+    columns:
+      - {name: part_date, dataType: INT, description: Day as a yyyymmdd number; partition column, example: 20260723}
+      - {name: call_id, dataType: BIGINT, description: Call identifier (same as cdr_detail.call_id), example: 900001}
+      - {name: end_cell_province, dataType: VARCHAR(8), description: "Province code of the last cell: HNI, HCM, DNG ...", example: HNI}
+      - {name: call_state, dataType: VARCHAR(16), description: "Final call state: ANSWERED, BUSY, NO_ANSWER, FAILED", example: ANSWERED}
+      - {name: call_type, dataType: VARCHAR(16), description: "Call type: VOICE, SMS or DATA", example: VOICE}
+      - {name: terminate_side, dataType: VARCHAR(16), description: "Side that ended the call: CALLER, CALLEE or NETWORK", example: CALLER}
+
+  default_catalog.api_views.v_kpi_daily_by_province:
+    description: View over cdr_daily with the columns published as the daily KPI.
+    owner: Network Data team
+    tier: Tier 2
+    tags: [Domain.Telecom, KPI]
+    columns:
+      - {name: call_date, dataType: DATE, description: Day, example: "2026-07-23"}
+      - {name: province, dataType: VARCHAR(64), description: Province, example: Ha Noi}
+      - {name: total_calls, dataType: BIGINT, description: Number of calls that day, example: 15230}
+      - {name: total_duration_sec, dataType: BIGINT, description: Total call duration that day in seconds, example: 1842300}
+
+  default_catalog.api_views.v_cdr_detail:
+    description: View over cdr_detail without the callee number.
+    owner: Network Data team
+    tier: Tier 1
+    tags: [PII.Sensitive, Domain.Telecom]
+    columns:
+      - {name: call_id, dataType: BIGINT, description: Unique identifier of the call, example: 900001}
+      - {name: call_date, dataType: DATE, description: Day of the call, example: "2026-07-23"}
+      - {name: call_time, dataType: DATETIME, description: Time the call started, example: "2026-07-23T08:15:42"}
+      - {name: province, dataType: VARCHAR(64), description: Province of the serving cell, example: Ha Noi}
+      - {name: caller_msisdn, dataType: VARCHAR(16), description: Caller phone number (MSISDN), example: "84912345678"}
+      - {name: duration_sec, dataType: INT, description: Call duration in seconds, example: 125}
+      - {name: call_type, dataType: VARCHAR(8), description: "Call type: VOICE, SMS or DATA", example: VOICE}
+
+  default_catalog.api_views.v_caller_daily_usage:
+    description: Calls and minutes per subscriber per day, from cdr_detail.
+    owner: Network Data team
+    tier: Tier 1
+    tags: [PII.Sensitive, Domain.Telecom]
+    columns:
+      - {name: caller_msisdn, dataType: VARCHAR(16), description: Caller phone number (MSISDN), example: "84912345678"}
+      - {name: call_date, dataType: DATE, description: Day, example: "2026-07-23"}
+      - {name: total_calls, dataType: BIGINT, description: Calls made that day, example: 12}
+      - {name: total_duration_sec, dataType: BIGINT, description: Total duration that day in seconds, example: 1460}

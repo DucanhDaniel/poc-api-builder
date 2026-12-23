@@ -1,10 +1,10 @@
-# Data API Platform (DAP): tính năng hiện tại
+# Data API Platform (DAPI): tính năng hiện tại
 
 Cập nhật 11/12/2026. Mọi thứ dưới đây đã chạy thật trên stack PoC (Docker Compose: StarRocks 3.4.8 + Iceberg trên HDFS, Keycloak 26 + OpenLDAP, 1 triệu dòng CDR mẫu). Chi tiết cách chạy và số đo nằm ở [README, mục Data API Platform](../README.md#data-api-platform-profile-dap-sản-phẩm-fastapi-thay-fusio).
 
 ## Tóm tắt
 
-- DAP biến **một câu SQL viết sẵn** thành **một API REST** có hợp đồng chặt: tham số có kiểu, cột trả về có kiểu, OpenAPI tự sinh. Đi kèm là quản lý hệ thống gọi, hạn mức, nhật ký và vòng đời phiên bản.
+- DAPI biến **một câu SQL viết sẵn** thành **một API REST** có hợp đồng chặt: tham số có kiểu, cột trả về có kiểu, OpenAPI tự sinh. Đi kèm là quản lý hệ thống gọi, hạn mức, nhật ký và vòng đời phiên bản.
 - Hai lớp bảo vệ trước StarRocks:
   - **theo hệ thống gọi:** tốc độ, quota ngày, số request đồng thời;
   - **theo API** (mới thêm 11/12): số request song song của API, số luồng và bộ nhớ mỗi truy vấn.
@@ -31,7 +31,7 @@ DE / quản trị ──► dap-portal (SSO) ──► Postgres: API + phiên b�
 | Trình soạn trên web | Xem bảng/cột trong StarRocks, viết SQL có tham số `:ten`. Bấm phân tích thì portal tự suy ra tham số và kiểu cột trả về (chạy thử với `LIMIT 0`). |
 | Chạy thử | Đi đúng đường xử lý của API thật (kiểm tham số, khoảng ngày, LIMIT, khớp schema), không qua cache. Tham số của lần chạy được lưu làm **test mẫu**. |
 | Kiểm trước khi đăng | Kiểm cấu trúc, trùng tên/path, chạy SQL thật, chạy lại test mẫu. Sai ở bất kỳ bước nào thì không đăng, bản cũ vẫn phục vụ. |
-| Đăng không qua duyệt | DE tự đăng; quản trị không phải duyệt. Đăng xong trong ~5 s, chỉ báo thành công khi **mọi worker** đã nạp bản mới. |
+| Đăng không qua duyệt | Admin đăng (từ 17/12/2026 chỉ admin thao tác với API), không có bước duyệt riêng. Đăng xong trong ~5 s, chỉ báo thành công khi **mọi worker** đã nạp bản mới. |
 | Nguồn định nghĩa | Mỗi API là một file YAML (đưa vào Git được), lịch sử mọi phiên bản lưu trong Postgres. File viết tay và API tạo trên web theo cùng một luật kiểm. |
 | Nạp lại nóng | Không restart. Bộ YAML mới có lỗi thì giữ nguyên bộ cũ, ghi lại lỗi. |
 
@@ -54,7 +54,8 @@ Các lớp bảo vệ, từ ngoài vào trong (ba lớp đầu chặn trước k
 | Lớp | Cơ chế | Vượt thì |
 |---|---|---|
 | Theo hệ thống gọi | Tốc độ (request/phút + burst), quota ngày, số request đồng thời. Kiểm trong **một Lua script nguyên tử** trên Redis; request bị từ chối không trừ hạn mức | 429 + `Retry-After` đúng thời điểm gọi lại được. **Không khóa IP** |
-| Theo API (mới) | `resources.max_concurrency`: số request chạy cùng lúc của API, mọi hệ thống cộng lại, dùng chung giữa các worker | 503 `API_BUSY` + `Retry-After`, không chạm StarRocks |
+| Theo grant (hệ thống × API) | Bắt buộc lúc cấp API: số request/phút (bắt buộc), đồng thời và quota ngày (tùy chọn), không vượt hạn mức chung của hệ thống | 429 + `Retry-After` |
+| Gói tài nguyên của hệ thống | Resource group StarRocks riêng `rg_dap_sys_<mã>` (gói S/M/L hoặc tự đặt): CPU, % bộ nhớ, số câu cùng lúc, trần CPU/số dòng quét/bộ nhớ mỗi câu | hết slot 503 `DB_BUSY`; câu vượt trần bị StarRocks giết, 422 `QUERY_RESOURCE_LIMIT` |
 | Theo truy vấn (mới) | `resources.dop` → `pipeline_dop`, `resources.mem_mb` → `query_mem_limit`. Đặt trên đúng kết nối chạy câu SQL, StarRocks tự cưỡng chế | 422 `QUERY_RESOURCE_LIMIT` ("thu hẹp bộ lọc") |
 | Thời gian | `timeout_sec` của API → `query_timeout` của StarRocks | 504 `QUERY_TIMEOUT` |
 | Toàn cụm | Resource group `rg_data_api` của user `api_reader` (CPU weight, 30% bộ nhớ, 20 truy vấn đồng thời) | 503 `DB_BUSY` |
@@ -89,8 +90,8 @@ Trần là một núm vặn: siết càng chặt thì API nhẹ càng giữ đư
 ## 6. Portal, nhật ký, thống kê
 
 - Đăng nhập SSO (Keycloak, tài khoản LDAP). Vai trò lấy theo nhóm LDAP:
-  - `api-admins` → quản trị;
-  - `data-engineers` → DE: soạn và đăng API, xem hệ thống và thống kê;
+  - `admins` → quản trị;
+  - `data-engineers` → DE: chỉ dùng SQL Editor của SSA, không có quyền DAPI nào (từ 17/12/2026);
   - không thuộc hai nhóm trên → 403.
 - Phân quyền: rollback, ngừng hỗ trợ, gỡ API, quản lý hệ thống và xem nhật ký chỉ dành cho quản trị.
 - **Nhật ký thao tác chỉ ghi thêm**: trigger trong Postgres chặn sửa/xóa. Ghi ai làm gì, trước/sau thế nào; không bao giờ ghi secret hay token.
@@ -111,19 +112,19 @@ Mọi số đo lấy trên một máy Docker Desktop (8,7 GB RAM) với StarRock
 
 | Hạng mục | Tình trạng |
 |---|---|
-| Triển khai Kubernetes | Chưa có Helm chart cho DAP (mới có cho Fusio). `dap-api` không trạng thái nên nhân bản được; `dap-portal` mới chạy được một bản |
+| Triển khai Kubernetes | Chưa có Helm chart cho DAPI (mới có cho Fusio). `dap-api` không trạng thái nên nhân bản được; `dap-portal` mới chạy được một bản |
 | Cô lập CPU cứng giữa các API | `dop` chỉ giới hạn số luồng, không chia phần CPU. Chia cứng cần `exclusive_cpu_cores` của resource group hoặc cụm StarRocks riêng cho API |
-| `max_concurrency` khi không có guard | Chỉ áp ở chế độ sản phẩm (`AUTH_MODE=jwt`) |
+| Hạn mức request khi không có guard | Chỉ áp ở chế độ sản phẩm (`AUTH_MODE=jwt`); gói tài nguyên (resource group) thì áp cả khi không có guard |
 | Lưới an toàn ở StarRocks | Mọi API chung user `api_reader`; `big_query_scan_rows_limit` / `big_query_cpu_second_limit` của resource group chưa bật |
 | Bảo mật dòng-cột theo hệ thống gọi | Chưa có. Chỉ cấp quyền theo từng API |
 | Xuất dữ liệu lớn bất đồng bộ | Chưa có. Kết quả lớn phải đi bằng phân trang |
 | Quota theo dữ liệu (số dòng quét) | Chưa có. Quota đang đếm theo request |
 | Cảnh báo ra ngoài (mail/chat), mTLS | Chưa có |
-| OpenMetadata cho DAP | Chưa thử (mới nối cho profile `fastapi`) |
+| OpenMetadata cho DAPI | Chưa thử (mới nối cho profile `fastapi`) |
 
 ## Đề xuất bước tiếp
 
 1. Bật `big_query_scan_rows_limit` và `big_query_cpu_second_limit` cho `rg_data_api` làm lưới an toàn sau trần theo API.
 2. Gắn trần tài nguyên mặc định khi tạo API mới, để DE phải chủ động nới chứ không mặc định là không giới hạn.
-3. Viết Helm chart cho DAP. Cân nhắc một cụm StarRocks nhỏ riêng cho API, đọc chung Iceberg catalog, để cô lập vật lý với tải phân tích.
+3. Viết Helm chart cho DAPI. Cân nhắc một cụm StarRocks nhỏ riêng cho API, đọc chung Iceberg catalog, để cô lập vật lý với tải phân tích.
 4. Dùng materialized view của StarRocks cho các API nặng (như `caller_usage`) để mỗi request rẻ hơn ngay từ đầu.

@@ -1,6 +1,6 @@
 // SSA SQL Editor trên PoC: query lưu trên server (/ssa/queries), Run chạy thật bằng danh tính StarRocks của người
 // dùng (/ssa/run), lịch sử chạy, định dạng SQL, explorer Workspace/Catalog. Hộp thoại "Share as API" gọi control
-// API của DAP như SSA thật sẽ gọi qua backend của nó với bearer token người dùng:
+// API của DAPI như SSA thật sẽ gọi qua backend của nó với bearer token người dùng:
 //   POST /sources/lookup  -> API đã dựng từ query này, SQL đã đổi so với lần chia sẻ chưa
 //   POST /analyze         -> bảng đọc, cột trả về, literal nên thành tham số
 //   POST /parameterize    -> thay literal đã chọn bằng :param; trả params, giá trị thử, date_range
@@ -40,6 +40,7 @@ const errText = (e) => e instanceof ApiError ? e.message : String(e);
 
 const pad2 = (n) => String(n).padStart(2, "0");
 const stamp = (d = new Date()) => `${d.toTimeString().slice(0, 8)} · ${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+const MIN_DESC = 30;   // = catalog.MIN_DESCRIPTION ở server
 const TABS_KEY = "ssa-tabs-v1";
 let saved = new Map();   // id -> query trên server (chưa xoá), mới sửa trước
 let tabs = [];           // { id | null (chưa lưu), name, sql: bản đã lưu, draft?: nội dung đang sửa, result?: lần chạy cuối }
@@ -324,7 +325,7 @@ async function showHistory() {
 let exMode = "ws", trash = null, catalog = null;
 const expanded = { home: true, fav: true, trash: false };
 const colCache = new Map();
-function showEditor() { if (/^#\/(admin|apis)/.test(location.hash)) location.hash = "#/"; }
+function showEditor() { if (/^#\/(admin|apis|catalog|my-apis)/.test(location.hash)) location.hash = "#/"; }
 async function renderTree() {
   const el = $("#tree"), q = $("#ex-q").value.trim().toLowerCase();
   const match = (s) => !q || s.toLowerCase().includes(q);
@@ -450,7 +451,7 @@ async function refreshUses() {
 // ------------------------------------------------------------------ hộp thoại
 
 const STEPS = ["Data and parameters", "API details", "Test", "Publish"];
-// Vòng đời đặt trên trang API: bản mới giữ nguyên (DAP tự chép từ bản đang chạy)
+// Vòng đời đặt trên trang API: bản mới giữ nguyên (DAPI tự chép từ bản đang chạy)
 function runtimeNote(pub) {
   return pub.stability === "deprecated" ? `\nThe API stays deprecated${pub.sunset ? ` until ${pub.sunset}` : ""}. Change this on the API page.` : "";
 }
@@ -529,13 +530,17 @@ async function openShare() {
     setStep(1); busy("Loading…");
     const [g, cur_] = await Promise.all([api("GET", "/me/groups"), w.mode === "update" ? api("GET", `/apis/${w.target}`) : null]);
     const pub = cur_?.published?.spec || {};
+    w.users = (cur_?.users || []).map(u => u.username);           // người dùng đã được duyệt gọi API này
+    w.visible ??= cur_ ? cur_.api.visible !== false : true;      // hiện trong danh mục API
     const i = w.info = Object.keys(w.info).length ? w.info : {
       name: w.mode === "update" ? w.target : slug(cur.name), summary: pub.summary || cur.name, description: pub.description || "",
       owner_group: cur_?.api?.owner_group || g.groups[0] || "", pii: (pub.tags || []).includes("PII.Sensitive"),
       max_days: pub.max_date_range_days || 62, cache: pub.cache_ttl_sec ?? 300, max_limit: pub.max_limit || 5000,
-      conc: pub.resources?.max_concurrency ?? ME.share_defaults?.max_concurrency ?? 5, timeout: pub.timeout_sec ?? ME.share_defaults?.timeout_sec ?? 60,
-      mem: pub.resources?.mem_mb ?? "", dop: pub.resources?.dop ?? "",
+      timeout: pub.timeout_sec ?? ME.share_defaults?.timeout_sec ?? 60,
+      // Khóa phân trang: bản đang chạy giữ nguyên; API mới thì đoán cột id (người đăng sửa được)
+      pag_keys: pub.pagination ? [].concat(pub.pagination.key) : Object.keys(w.response).filter(c => /^id$|_id$/i.test(c)).slice(0, 1),
     };
+    i.pag_keys = i.pag_keys.filter(c => c in w.response);   // SQL đổi cột thì bỏ khóa không còn
     i.path ||= pub.path || `/v1/ssa/${i.name.replace(/_/g, "-")}`;
     const inp = (k, attrs = {}) => h("input", { value: i[k], oninput: (e) => i[k] = attrs.type === "number" ? Number(e.target.value) : e.target.value, ...attrs });
     body.replaceChildren(
@@ -545,34 +550,49 @@ async function openShare() {
         h("label", { class: "field" }, h("span", {}, "API name"), inp("name", { disabled: w.mode === "update", pattern: "[a-z][a-z0-9_]*" })),
         h("label", { class: "field" }, h("span", {}, "Path"), inp("path")),
         h("label", { class: "field full" }, h("span", {}, "Summary"), inp("summary")),
-        h("label", { class: "field full" }, h("span", {}, "Description"), h("textarea", { rows: 2, oninput: (e) => i.description = e.target.value }, i.description)),
-        h("label", { class: "field" }, h("span", {}, "Owner group"),
-          h("select", { onchange: (e) => i.owner_group = e.target.value }, g.groups.map(x => h("option", { value: x, selected: x === i.owner_group }, x)))),
+        h("label", { class: "field full" }, h("span", {}, "Description"), h("textarea", { rows: 3, oninput: (e) => i.description = e.target.value }, i.description),
+          h("span", { class: "hint" }, `Shown in the API catalog. Say what the data is, how it is filtered and what one row means (at least ${MIN_DESC} characters). Users never see the SQL.`)),
         h("label", { class: "field" }, h("span", {}, "Sensitive data"), h("span", { class: "row" }, h("input", { type: "checkbox", checked: i.pii, onchange: (e) => i.pii = e.target.checked }), "Contains PII")),
         w.dateRange ? h("label", { class: "field" }, h("span", {}, `Max date range in days · ${w.dateRange.join(" → ")}`), inp("max_days", { type: "number", min: 1 })) : "",
         h("label", { class: "field" }, h("span", {}, "Cache TTL, seconds"), inp("cache", { type: "number", min: 0 })),
-        h("label", { class: "field" }, h("span", {}, "Max rows per call"), inp("max_limit", { type: "number", min: 1 }))),
-      h("p", { class: "hint" }, "The owner group must be able to read every table in the SQL."),
-      h("h3", {}, "Runtime limits"),
-      h("p", { class: "hint" }, "Apply to this API as a whole, across every system that calls it. Each system's own limits still apply.",
-        can("api.publish") ? "" : ` Without an administrator: up to ${(ME.share_caps || {}).max_concurrency} concurrent, ${(ME.share_caps || {}).timeout_sec} s, ${fmtN((ME.share_caps || {}).mem_mb)} MB, ${(ME.share_caps || {}).dop} threads.`),
-      h("div", { class: "grid four" },
-        h("label", { class: "field" }, h("span", {}, "Concurrent requests *"), inp("conc", { type: "number", min: 1, required: true })),
-        h("label", { class: "field" }, h("span", {}, "Timeout, seconds"), inp("timeout", { type: "number", min: 2, max: 300 })),
-        h("label", { class: "field" }, h("span", {}, "Memory per query, MB"), inp("mem", { type: "number", min: 16, placeholder: "Group default" })),
-        h("label", { class: "field" }, h("span", {}, "Threads per query"), inp("dop", { type: "number", min: 1, placeholder: "Default" }))));
-    footer(h("button", { onclick: guard(step1) }, "Back"), h("button", { class: "primary", onclick: guard(async () => {
-      if (!(Number(w.info.conc) >= 1)) throw new ApiError(400, "Set the concurrent request limit under Runtime limits");
-      await step3();
-    }) }, "Next"));
+        h("label", { class: "field" }, h("span", {}, "Max rows per call"), inp("max_limit", { type: "number", min: 1 })),
+        h("label", { class: "field" }, h("span", {}, "Timeout, seconds"), inp("timeout", { type: "number", min: 2, max: 300 }),
+          h("span", { class: "hint" }, "Each call runs as the calling user, with that user's own data access.")),
+        pagField()));
+    footer(h("button", { onclick: guard(step1) }, "Back"), h("button", { class: "primary", onclick: guard(step3) }, "Next"));
+  }
+  // Phân trang: Data API tự bọc SQL theo các cột khóa (không phải sửa SQL). Thứ tự khóa = thứ tự cột trong SQL.
+  function pagField() {
+    const i = w.info, manual = /(^|[^:\w]):_after\b/.test(w.sql);
+    const hint = h("span", { class: "hint" });
+    const draw = () => hint.replaceChildren(i.pag_keys.length
+      ? `Callers read every row page by page with next_cursor, ordered by ${i.pag_keys.join(", ")}. The combination must be unique and never NULL, for example an ID or the GROUP BY columns.`
+      : `No pagination: callers get only the first ${fmtN(Number(i.max_limit) || 0)} rows. Pick an ID, or the GROUP BY columns, to let them read everything.`);
+    const toggle = (c, on) => {
+      const set = new Set(i.pag_keys); on ? set.add(c) : set.delete(c);
+      i.pag_keys = Object.keys(w.response).filter(x => set.has(x)); draw();
+    };
+    draw();
+    return h("div", { class: "field full" }, h("span", {}, manual ? "Pagination key · the SQL filters on :_after, pick one column" : "Pagination key"),
+      h("div", { class: "row wrap" }, Object.keys(w.response).map(c => h("label", { class: "row" },
+        h("input", { type: "checkbox", checked: i.pag_keys.includes(c), onchange: (e) => toggle(c, e.target.checked) }), h("code", {}, c)))),
+      hint);
+  }
+  // Giống catalog.catalog_problem ở server: API hiện trong danh mục cần tiêu đề (khác tên) + mô tả đủ dài
+  function catalogProblem() {
+    const i = w.info, norm = (x) => String(x || "").toLowerCase().replace(/[\s_\-]+/g, "");
+    const sum = (i.summary || "").trim(), desc = (i.description || "").trim(), probs = [];
+    if (sum.length < 5 || norm(sum) === norm(i.name)) probs.push("a summary (title) that is not just the API name");
+    if (desc.length < MIN_DESC || [norm(i.name), norm(sum)].includes(norm(desc))) probs.push(`a description of at least ${MIN_DESC} characters`);
+    return probs.length ? `To show this API in the catalog, go back to step 2 (Details) and add ${probs.join(" and ")}. Or untick "Show in the API catalog".` : null;
   }
   function spec() {
     const i = w.info;
     const s = { name: i.name, path: i.path, group: "ssa", owner: i.owner_group, summary: i.summary, description: i.description || undefined,
       tags: i.pii ? ["PII.Sensitive"] : [], cache_ttl_sec: Number(i.cache) || 0, default_limit: Math.min(1000, Number(i.max_limit)), max_limit: Number(i.max_limit),
-      params: w.params, response: w.response, sql: w.sql, timeout_sec: Number(i.timeout) || 60,
-      resources: Object.fromEntries([["max_concurrency", i.conc], ["mem_mb", i.mem], ["dop", i.dop]].filter(([, v]) => Number(v) > 0).map(([k, v]) => [k, Number(v)])) };
+      params: w.params, response: w.response, sql: w.sql, timeout_sec: Number(i.timeout) || 60 };
     if (w.dateRange) { s.date_range = w.dateRange; s.max_date_range_days = Number(i.max_days); }
+    if (i.pag_keys?.length) s.pagination = { key: i.pag_keys.length === 1 ? i.pag_keys[0] : i.pag_keys };
     return s;
   }
 
@@ -587,14 +607,24 @@ async function openShare() {
     for (const n of Object.keys(w.params)) sqlHtml = sqlHtml.replaceAll(":" + n, `<mark>:${n}</mark>`);
     const pre = h("pre", { class: "sql" }); pre.innerHTML = sqlHtml;
     body.replaceChildren(h("h3", {}, "SQL"), pre, testInputs.length ? h("div", { class: "grid" }, testInputs) : "", out);
-    const run = async () => {
+    const run = async (cursor = null, page = 1) => {
       out.replaceChildren(h("p", { class: "hint" }, "Running…"));
-      const r = await api("POST", "/preview", { spec: spec(), params: { ...w.test, limit: spec().default_limit } });
+      const s = spec();
+      const r = await api("POST", "/preview", { spec: s, params: { ...w.test, limit: s.default_limit, ...(cursor ? { cursor } : {}) } });
       const b = r.body || {};
       if (r.status !== 200) { w.tested = false; const e = b.error || {}; out.replaceChildren(h("div", { class: "callout bad" }, `✕ HTTP ${r.status} ${e.code || ""}: ${e.message || ""}`, e.cause ? h("div", { class: "hint" }, e.cause) : "", e.details ? h("pre", { class: "sql" }, JSON.stringify(e.details, null, 2)) : "")); return; }
       w.tested = true;
-      const cols = Object.keys(w.response);
-      out.replaceChildren(h("div", { class: "callout good" }, `✓ ${b.items.length} rows · ${r.ms} ms` + (b.has_more ? " · more pages available" : "")),
+      const cols = Object.keys(w.response), keys = w.info.pag_keys || [];
+      // Khóa phải duy nhất và không NULL: kiểm trên trang vừa chạy (không chứng minh được cho cả bảng, nhưng bắt lỗi chọn sai)
+      const tuples = b.items.map(row => JSON.stringify(keys.map(k => row[k] ?? null)));
+      const nulls = keys.length ? b.items.filter(row => keys.some(k => row[k] == null)).length : 0;
+      const dups = tuples.length - new Set(tuples).size;
+      const pageNote = keys.length ? ` · page ${page}` + (b.has_more ? ", more pages available" : ", last page") : (b.has_more ? " · more rows exist but callers cannot page without a key" : "");
+      out.replaceChildren(h("div", { class: "callout good" }, `✓ ${b.items.length} rows · ${r.ms} ms${pageNote}`,
+          b.next_cursor ? h("button", { class: "link", style: "margin-left: 12px", onclick: guard(() => run(b.next_cursor, page + 1)) }, "Next page") : "",
+          page > 1 ? h("button", { class: "link", style: "margin-left: 12px", onclick: guard(() => run()) }, "First page") : ""),
+        keys.length && dups ? h("div", { class: "callout warn" }, `⚠ ${dups} row${dups > 1 ? "s" : ""} on this page repeat the pagination key ${keys.join(", ")}. Callers would miss rows between pages: add columns to the key.`) : "",
+        nulls ? h("div", { class: "callout warn" }, `⚠ ${nulls} row${nulls > 1 ? "s" : ""} on this page have a NULL pagination key. Paging stops with an error when a page ends on such a row: pick columns that are never NULL.`) : "",
         h("div", { class: "tbl" }, h("table", {}, h("tr", {}, cols.map(c => h("th", {}, c))), b.items.slice(0, 200).map(row => h("tr", {}, cols.map(c => h("td", {}, row[c] ?? "null")))))));
     };
     footer(h("button", { onclick: guard(step2) }, "Back"), h("button", { onclick: guard(run) }, "Run again"), h("button", { class: "primary", onclick: guard(async () => { if (!w.tested) await run(); if (w.tested) await step4(); }) }, "Next"));
@@ -607,10 +637,15 @@ async function openShare() {
     const note = h("textarea", { rows: 2, placeholder: "Version note" });
     const s = spec();
     body.replaceChildren(h("div", { class: "grid" },
-      h("div", {}, h("b", {}, s.path), h("div", { class: "hint" }, `${Object.keys(s.params).length} parameters · ${Object.keys(s.response).length} columns · owner ${s.owner}`)),
-      h("div", { class: "hint" }, "After publishing, an SSA administrator opens the API to external systems.")),
-      h("label", { class: "field" }, h("span", {}, "Note"), note));
+      h("div", {}, h("b", {}, s.path), h("div", { class: "hint" }, `${Object.keys(s.params).length} parameters · ${Object.keys(s.response).length} columns · owner ${s.owner}`))),
+      h("label", { class: "field" }, h("span", {}, "Note"), note),
+      h("label", { class: "row" }, h("input", { type: "checkbox", checked: w.visible, onchange: (e) => w.visible = e.target.checked }),
+        h("span", {}, h("b", {}, "Show in the API catalog"), h("div", { class: "hint" },
+          "Every SSA user sees the API's request, response and the tables it reads (descriptions and structure, never data), and can file a request to use it. Nobody can call it until an admin approves their request."))),
+      w.users.length ? h("p", { class: "hint" }, `${w.users.length} user${w.users.length > 1 ? "s" : ""} already approved to call this API: ${w.users.join(", ")}.`) : null);
     const publish = async (ack = false) => {
+      const prob = w.visible ? catalogProblem() : null;
+      if (prob) throw new ApiError(400, prob);
       await api("PUT", `/apis/${s.name}/draft`, { spec: s, note: note.value, test_params: w.test, source: { system: "ssa", ref: ref(cur), url: `${location.origin}/portal/ssa#${ref(cur)}`, sql: cur.sql } });
       let r;
       try { r = await api("POST", `/apis/${s.name}/publish`, { note: note.value, owner_group: s.owner, ack_breaking: ack }); }
@@ -618,22 +653,24 @@ async function openShare() {
         if (e.status === 409 && e.detail?.code === "BREAKING_CHANGE") {
           const ok = h("input", { type: "checkbox" });
           body.replaceChildren(h("div", { class: "callout warn" }, "⚠ Breaking changes:", h("ul", {}, e.detail.changes.map(c => h("li", {}, c)))),
-            h("label", { class: "row" }, ok, "I have notified the affected systems"));
+            h("label", { class: "row" }, ok, "I have notified the users calling this API"));
           return footer(h("button", { class: "primary", onclick: guard(async () => { if (!ok.checked) throw new ApiError(400, "Confirmation required"); await publish(true); }) }, "Publish anyway"));
         }
         throw e;
       }
       if (!r.ok) { body.prepend(h("div", { class: "callout bad" }, `✕ Publish failed at ${r.stage}: ${r.error}`)); return; }
-      done(r);
+      let visErr = null;
+      try { await api("POST", `/apis/${s.name}/visibility`, { visible: w.visible }); } catch (e) { visErr = errText(e); }
+      done(r, visErr);
     };
     footer(h("button", { onclick: guard(step3) }, "Back"), h("button", { class: "primary", onclick: guard(() => publish(false)) }, w.mode === "update" ? "Publish new version" : "Publish"));
   }
-  // Đăng xong: sang trang quản lý API (ví dụ gọi, mở cho hệ thống, phiên bản, runtime limits)
-  function done(r) {
+  // Đăng xong: sang trang quản lý API (ví dụ gọi, người dùng được duyệt, phiên bản, runtime limits)
+  function done(r, visErr) {
     const s = spec();
-    justPublished = { name: s.name, version: r.version };
+    justPublished = { name: s.name, version: r.version, visErr };
     close();
-    toast(`Published ${s.name} v${r.version}`);
+    toast(`Published ${s.name} v${r.version}` + (w.visible ? " · in the API catalog" : " · hidden from the catalog"));
     location.hash = `#/apis/${s.name}`;
   }
 
@@ -650,7 +687,8 @@ async function init() {   // chạy sau khi mọi script (kể cả ssa-admin.js
   $("#top-name").textContent = $("#foot-name").textContent = ME.username.toUpperCase();
   $("#foot-sub").textContent = `${ME.username} · ${isAdmin() ? "ADMIN" : "USER"}`;
   $("#foot-sub").title = (ME.groups || []).join(", ");
-  $("#nav-api-access").hidden = !isAdmin();
+  $("#nav-requests").hidden = !can("request.review");
+  $("#nav-api-access").hidden = !can("grant.manage");
   $("#nav-apis").hidden = !can("api.read");
   $("#logout").addEventListener("click", async () => {
     const r = await fetch("/portal/auth/logout", { method: "POST", headers: { "X-CSRF-Token": ME.csrf }, credentials: "same-origin" });
@@ -688,8 +726,8 @@ async function init() {   // chạy sau khi mọi script (kể cả ssa-admin.js
   const buildMenu = () => {
     const q = cur.id != null ? saved.get(cur.id) : null;
     menu.replaceChildren(
-      item("share", "Share as API", safely(openShare), h("span", { class: "new" }, "New")),
-      h("div", { class: "sep" }),
+      can("api.edit") ? item("share", "Share as API", safely(openShare), h("span", { class: "new" }, "New")) : "",
+      can("api.edit") ? h("div", { class: "sep" }) : "",
       item(null, "Rename", () => renameQuery(cur)),
       item(null, "Duplicate", () => saveAs(false)),
       q ? item("star", q.favorite ? "Remove from Favorites" : "Add to Favorites", safely(() => toggleFavorite(q))) : "",
@@ -727,7 +765,7 @@ async function init() {   // chạy sau khi mọi script (kể cả ssa-admin.js
   window.addEventListener("beforeunload", () => { keepDraft(); persistTabs(); });
   route();
 }
-// #query:<id>: liên kết nguồn mà DAP lưu cho API (mở đúng query trong editor).
+// #query:<id>: liên kết nguồn mà DAPI lưu cho API (mở đúng query trong editor).
 function openFromHash(initial) {
   const m = location.hash.match(/^#query:(\d+)$/);
   if (!m) return;

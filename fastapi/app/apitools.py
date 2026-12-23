@@ -24,9 +24,8 @@ from app import main as core  # noqa: E402
 API_DIR = core.API_DIR
 
 FIELD_ORDER = ["name", "path", "group", "owner", "tags", "summary", "description", "timeout_sec", "default_limit",
-               "max_limit", "date_range", "max_date_range_days", "cache_ttl_sec", "resources", "pagination", "stability", "sunset", "params",
+               "max_limit", "date_range", "max_date_range_days", "cache_ttl_sec", "pagination", "stability", "sunset", "params",
                "response", "sql"]
-RESOURCE_KEYS = ["max_concurrency", "dop", "mem_mb"]
 _CAST = {"int": int, "float": float, "decimal": float, "bool": lambda v: str(v).lower() in ("1", "true", "yes")}
 
 
@@ -43,6 +42,13 @@ _Dumper.add_representer(str, _str_representer)
 
 def _empty(v: Any) -> bool:
     return v is None or v == "" or v == [] or v == {}
+
+
+def pagination_keys(pag: Optional[dict]) -> list[str]:
+    """Cột khóa phân trang dạng danh sách: `key` trong spec là một tên cột hoặc danh sách tên cột."""
+    key = (pag or {}).get("key")
+    keys = [key] if isinstance(key, str) else list(key or [])
+    return [k.strip() for k in keys if isinstance(k, str) and k.strip()]
 
 
 def clean_spec(raw: dict) -> dict:
@@ -63,23 +69,23 @@ def clean_spec(raw: dict) -> dict:
     if params:
         spec["params"] = params
     if pag := raw.get("pagination"):
-        if pag.get("key"):
-            initial = pag.get("initial")
-            initial = 0 if _empty(initial) else initial
-            if isinstance(initial, str) and initial.lstrip("-").isdigit():
-                initial = int(initial)
-            spec["pagination"] = {"key": pag["key"], "initial": initial}
+        keys = pagination_keys(pag)
+        if keys:
+            out: dict[str, Any] = {"key": keys[0] if len(keys) == 1 else keys}
+            # initial chỉ có nghĩa khi SQL tự lọc :_after; SQL không có :_after thì Data API tự bọc SQL để phân trang
+            if core.KEYSET_PARAM in core.compile_sql(str(raw.get("sql") or ""), True)[1]:
+                initial = pag.get("initial")
+                initial = 0 if _empty(initial) else initial
+                if isinstance(initial, str) and initial.lstrip("-").isdigit():
+                    initial = int(initial)
+                out["initial"] = initial
+            spec["pagination"] = out
         else:
             spec.pop("pagination", None)
     for k in ("timeout_sec", "default_limit", "max_limit", "max_date_range_days", "cache_ttl_sec"):
         if k in spec:
             spec[k] = int(spec[k])
-    res = {k: int(v) for k, v in (raw.get("resources") or {}).items() if not _empty(v)}
-    if res:  # khoá lạ giữ lại để ApiSpec báo lỗi, không lặng lẽ bỏ
-        spec["resources"] = dict(sorted(res.items(), key=lambda kv: RESOURCE_KEYS.index(kv[0])
-                                        if kv[0] in RESOURCE_KEYS else len(RESOURCE_KEYS)))
-    else:
-        spec.pop("resources", None)
+    spec.pop("resources", None)  # trần tài nguyên theo API đã bỏ (17/12): theo resource group của hệ thống gọi
     if "sql" in spec:
         spec["sql"] = "\n".join(line.rstrip() for line in str(spec["sql"]).strip().splitlines()) + "\n"
     return {k: spec[k] for k in FIELD_ORDER if k in spec}
@@ -168,7 +174,7 @@ _SQL_QUOTED = re.compile(r"(--[^\n]*|/\*.*?\*/)|'(?:[^'\\]|\\.|'')*'|\"(?:[^\"\\
 
 
 def explain_sql_error(sql: str, message: str, line_offset: int = 0) -> str:
-    """Lỗi StarRocks dễ đọc hơn: trừ số dòng mà DAP bọc thêm quanh SQL (subquery LIMIT 0...), và khi là lỗi cú pháp
+    """Lỗi StarRocks dễ đọc hơn: trừ số dòng mà DAPI bọc thêm quanh SQL (subquery LIMIT 0...), và khi là lỗi cú pháp
     thì chỉ ra ký tự không phải ASCII nằm ngoài chuỗi/comment (thường do bộ gõ tiếng Việt: ] thành Ư, [ thành Ơ)."""
     if line_offset:
         message = re.sub(r"\bline (\d+)", lambda m: f"line {max(1, int(m.group(1)) - line_offset)}", message)
@@ -262,13 +268,7 @@ def breaking_changes(old: dict, new: dict) -> list[str]:
     o_days, n_days = old.get("max_date_range_days"), new.get("max_date_range_days")
     if n_days and (not o_days or int(n_days) < int(o_days)):
         out.append(f"Max date range reduced {o_days or 'unlimited'} -> {n_days} days")
-    o_res, n_res = old.get("resources") or {}, new.get("resources") or {}
-    for k, what, effect in (("max_concurrency", "max concurrent requests", "callers will see more 503 API_BUSY"),
-                            ("dop", "pipeline DOP", "queries run slower and may time out"),
-                            ("mem_mb", "memory per query in MB", "large queries may fail with 422 QUERY_RESOURCE_LIMIT")):
-        if n_res.get(k) and (not o_res.get(k) or int(n_res[k]) < int(o_res[k])):
-            out.append(f"{what.capitalize()} reduced {o_res.get(k) or 'unlimited'} -> {n_res[k]}: {effect}")
-    if (old.get("pagination") or {}).get("key") != (new.get("pagination") or {}).get("key") and old.get("pagination"):
+    if old.get("pagination") and pagination_keys(old.get("pagination")) != pagination_keys(new.get("pagination")):
         out.append("Keyset pagination changed or removed: existing next_cursor values become invalid")
     return out
 
@@ -290,23 +290,20 @@ async def run_sample(raw_spec: dict, params: dict[str, Any], sr=None) -> dict:
 # --------------------------------------------------------------------------- danh mục bảng (học từ Fusio Connection/Database)
 
 _IDENT = re.compile(r"^[A-Za-z_]\w*(\.[A-Za-z_]\w*){1,2}$")
-CATALOG_SCHEMAS = [x.strip() for x in os.getenv("DAP_CATALOG_SCHEMAS", "api_views,iceberg_catalog.telecom").split(",")
+CATALOG_SCHEMAS = [x.strip() for x in os.getenv("DAPI_CATALOG_SCHEMAS", "api_views,iceberg_catalog.telecom").split(",")
                    if x.strip()]
 
 
 def _plain_query(sql: str, sr=None) -> list[tuple]:
     if sr is not None:
         return sr.run(sql, (), 30, prepared=False)[1]
-    conn = core.db._get_pool().get_connection()
-    try:
+    with core.db.connection() as conn:
         cur = conn.cursor()
         try:
             cur.execute(sql)
             return cur.fetchall()
         finally:
             cur.close()
-    finally:
-        conn.close()
 
 
 def catalog_tables(sr=None, schemas: Optional[list[str]] = None) -> list[dict]:
@@ -327,8 +324,34 @@ def catalog_tables(sr=None, schemas: Optional[list[str]] = None) -> list[dict]:
 def catalog_columns(table: str, sr=None) -> list[dict]:
     if not _IDENT.match(table):
         raise ValueError("Invalid table name")
-    rows = _plain_query(f"DESC {table}", sr)
+    try:
+        rows = _plain_query(f"DESC {table}", sr)
+    except core.ApiError as e:
+        # StarRocks 3.5 + Ranger: DESC trên view đòi quyền trên TABLE cùng tên (bug, policy view không khớp) nên
+        # luôn bị từ chối. Chỉ khi view nằm trong SHOW TABLES của chính user này (Ranger đã lọc) mới lấy cột từ
+        # metadata của SELECT ... LIMIT 0, chạy cũng bằng user đó.
+        if sr is None or e.body.code != "ACCESS_DENIED" or not _visible_to(table, sr):
+            raise
+        description, _ = sr.execute_raw(f"SELECT * FROM {table} LIMIT 0", (), 30, prepared=False)
+        return [{"name": _s(d[0]), "type": _FIELD_TYPE_SQL.get(FieldType.get_info(d[1]) or "", "unknown")}
+                for d in description]
     return [{"name": _s(r[0]), "type": _s(r[1])} for r in rows]
+
+
+_FIELD_TYPE_SQL = {"TINY": "tinyint", "SHORT": "smallint", "LONG": "int", "INT24": "int", "LONGLONG": "bigint",
+                   "FLOAT": "float", "DOUBLE": "double", "DECIMAL": "decimal", "NEWDECIMAL": "decimal",
+                   "DATE": "date", "NEWDATE": "date", "DATETIME": "datetime", "TIMESTAMP": "datetime",
+                   "VARCHAR": "varchar", "VAR_STRING": "varchar", "STRING": "varchar", "JSON": "json",
+                   "BIT": "boolean", "BLOB": "varbinary"}
+
+
+def _visible_to(table: str, sr) -> bool:
+    schema, name = table.rsplit(".", 1)
+    try:
+        rows = _plain_query(f"SHOW TABLES FROM {schema}", sr)
+    except Exception:  # noqa: BLE001
+        return False
+    return name.lower() in {_s(r[0]).lower() for r in rows}
 
 
 def _s(v: Any) -> str:

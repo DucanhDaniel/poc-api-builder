@@ -13,7 +13,7 @@
 #
 # Profile phụ: openmetadata (OM server + MySQL + Elasticsearch, ~3 GB RAM), loadtest (k6), om-ingest (CLI ingestion),
 # sso (OpenLDAP + Keycloak: đăng nhập tập trung bằng tài khoản LDAP), netserve (proxy HTTPS + CA nội bộ +
-# hệ thống mẫu dap-client gọi API từ mạng khác), dab (Data API builder + ProxySQL viết lại SQL cho StarRocks).
+# hệ thống mẫu dapi-client gọi API từ mạng khác), dab (Data API builder + ProxySQL viết lại SQL cho StarRocks).
 
 name: poc-data-api
 
@@ -21,8 +21,8 @@ networks:
   poc-net:
     name: poc-data-api-net
     driver: bridge
-  # Mạng của "hệ thống khác" (profile netserve): chỉ có proxy netserve và hệ thống mẫu dap-client.
-  # Từ đây không thấy dap-api, Keycloak, StarRocks -> giống firewall chỉ mở 8443/9443 tới netserve.
+  # Mạng của "hệ thống khác" (profile netserve): chỉ có proxy netserve và hệ thống mẫu dapi-client.
+  # Từ đây không thấy dapi-api, Keycloak, StarRocks -> giống firewall chỉ mở 8443/9443 tới netserve.
   partner-net:
     name: poc-partner-net
     driver: bridge
@@ -38,8 +38,8 @@ volumes:
   ldap_data:         # cấu hình cn=config + dữ liệu OpenLDAP (xóa volume = nạp lại dữ liệu mẫu)
   keycloak_db:       # Postgres của Keycloak (realm, client, user đã import từ LDAP, session)
   pki:               # CA riêng + cert netserve; khóa riêng chỉ nằm ở đây (ca.crt chép ra ./tls/ca.crt)
-  dap_db:            # Postgres của Data API Platform: API + phiên bản, hệ thống kết nối, audit, usage
-  dap_redis:         # chính sách truy cập + bộ đếm hạn mức (AOF, không bao giờ evict)
+  dapi_db:            # Postgres của Data API Platform: API + phiên bản, hệ thống kết nối, audit, usage
+  dapi_redis:         # chính sách truy cập + bộ đếm hạn mức (AOF, không bao giờ evict)
   ranger_db:         # Postgres của Apache Ranger Admin (policy, user/nhóm đồng bộ từ LDAP)
 
 x-data-api: &data-api
@@ -215,10 +215,10 @@ services:
       API_READER_PASSWORD: ${API_READER_PASSWORD:?Thiếu API_READER_PASSWORD trong .env}
       OM_READER_PASSWORD: ${OM_READER_PASSWORD:?Thiếu OM_READER_PASSWORD trong .env}   # user om_reader cho OpenMetadata
       DATA_VIEWER_PASSWORD: ${DATA_VIEWER_PASSWORD:?Thiếu DATA_VIEWER_PASSWORD trong .env}   # user data_viewer cho DBeaver
-      # Data API Platform (05-dap-identity.sql, cần StarRocks >= 3.5). Bỏ trống DAP_RUNNER_PASSWORD thì bỏ qua bước này.
-      DAP_RUNNER_PASSWORD: ${DAP_RUNNER_PASSWORD:-}
-      DAP_GRANTOR_PASSWORD: ${DAP_GRANTOR_PASSWORD:-}
-      DAP_PROBE_PASSWORD: ${DAP_PROBE_PASSWORD:-}
+      # Data API Platform (05-dapi-identity.sql, cần StarRocks >= 3.5). Bỏ trống DAPI_RUNNER_PASSWORD thì bỏ qua bước này.
+      DAPI_RUNNER_PASSWORD: ${DAPI_RUNNER_PASSWORD:-}
+      DAPI_GRANTOR_PASSWORD: ${DAPI_GRANTOR_PASSWORD:-}
+      DAPI_PROBE_PASSWORD: ${DAPI_PROBE_PASSWORD:-}
       # Tách đôi (Keycloak trên VPS): host.docker.internal:18180 = ssh -L của scripts/vps.sh tunnel
       JWT_JWKS_URL: ${JWT_JWKS_URL:-http://keycloak:8080/realms/poc/protocol/openid-connect/certs}
       JWT_ISSUER: ${KEYCLOAK_PUBLIC_URL:-http://localhost:8180}/realms/poc
@@ -487,7 +487,7 @@ services:
   #   trình duyệt ──► Keycloak :8180 (realm poc) ──bind kiểm mật khẩu──► OpenLDAP :1389 (dc=poc,dc=local)
   #                        │ token OIDC
   #                        ▼
-  #                  ứng dụng (dap-portal, SSA: client OIDC của realm poc)
+  #                  ứng dụng (dapi-portal, SSA: client OIDC của realm poc)
   # ==========================================
   # Image tự build từ Alpine (OpenLDAP 2.6). Lần đầu nạp dữ liệu mẫu: 4 user, 3 group (groupOfNames, có memberOf),
   # service account cn=svc-keycloak chỉ đọc. Không cho đọc ẩn danh: muốn search phải bind.
@@ -560,7 +560,7 @@ services:
       KC_DB_URL: jdbc:postgresql://keycloak-db:5432/keycloak
       KC_DB_USERNAME: keycloak
       KC_DB_PASSWORD: ${KEYCLOAK_DB_PASSWORD:?Thiếu KEYCLOAK_DB_PASSWORD trong .env}
-      # Trình duyệt vào bằng URL công khai (https://netserve:8443 qua proxy TLS), còn container khác (dap-portal đổi
+      # Trình duyệt vào bằng URL công khai (https://netserve:8443 qua proxy TLS), còn container khác (dapi-portal đổi
       # code lấy token, lấy JWKS) vào bằng keycloak:8080. Cố định URL công khai làm issuer, cho phép kênh
       # nội bộ dùng URL của request.
       KC_HOSTNAME: ${KEYCLOAK_PUBLIC_URL:-http://localhost:8180}
@@ -591,28 +591,27 @@ services:
         aliases: [keycloak]
 
   # ==========================================
-  # DATA API PLATFORM (profile dap): chạy cùng profile sso + netserve
+  # DATA API PLATFORM (profile dapi): chạy cùng profile sso + netserve
   #
-  #   [partner-net] hệ thống ──https──► netserve:9443 ──► /oauth/token ──► keycloak (client_credentials)
-  #                                                  └──► /v1/...      ──► dap-api (guard: JWT + chính sách + hạn mức)
-  #   [host]        DE/admin ──http──► 127.0.0.1:8095 ──► dap-portal (SSO Keycloak, quy trình duyệt, cấp hệ thống)
+  #   [partner-net] hệ thống ──https──► netserve:9443 ──► /v1/... ──► dapi-api (guard: API key + chính sách + hạn mức)
+  #   [host]        DE/admin ──http──► 127.0.0.1:8095 ──► dapi-portal (SSO Keycloak, quy trình duyệt, cấp hệ thống)
   #
-  #   docker compose --profile sso --profile netserve --profile dap up -d --build
-  #   docker compose run --rm dap-keycloak-init     # lần đầu (chạy lại được): client dap-portal + dap-control
+  #   docker compose --profile sso --profile netserve --profile dapi up -d --build
+  #   docker compose run --rm dapi-keycloak-init     # lần đầu (chạy lại được): client dapi-portal + dapi-control
   # ==========================================
-  dap-db:
-    profiles: ["dap"]
+  dapi-db:
+    profiles: ["dapi"]
     image: postgres:${KEYCLOAK_DB_VERSION:-18-alpine}
-    container_name: poc-dap-db
+    container_name: poc-dapi-db
     restart: unless-stopped
     environment:
-      POSTGRES_DB: dap
-      POSTGRES_USER: dap
-      POSTGRES_PASSWORD: ${DAP_DB_PASSWORD:?Thiếu DAP_DB_PASSWORD trong .env}
+      POSTGRES_DB: dapi
+      POSTGRES_USER: dapi
+      POSTGRES_PASSWORD: ${DAPI_DB_PASSWORD:?Thiếu DAPI_DB_PASSWORD trong .env}
     volumes:
-      - dap_db:/var/lib/postgresql
+      - dapi_db:/var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U dap -d dap"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U dapi -d dapi"]
       interval: 5s
       timeout: 5s
       retries: 30
@@ -621,14 +620,14 @@ services:
 
   # Redis riêng cho chính sách: Redis cache (poc-redis) chạy allkeys-lru, có thể đẩy mất khoá chính sách
   # -> ở đây noeviction + AOF (restart không mất bộ đếm quota, không mất trạng thái thu hồi).
-  dap-redis:
-    profiles: ["dap"]
+  dapi-redis:
+    profiles: ["dapi"]
     image: redis:7.4-alpine
-    container_name: poc-dap-redis
+    container_name: poc-dapi-redis
     restart: unless-stopped
     command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction", "--appendonly", "yes", "--appendfsync", "everysec"]
     volumes:
-      - dap_redis:/data
+      - dapi_redis:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -638,30 +637,32 @@ services:
       - poc-net
 
   # Data plane: cùng image FastAPI, bật guard (AUTH_MODE=jwt). Không mở cổng host: chỉ đi qua netserve.
-  dap-api:
-    profiles: ["dap"]
+  dapi-api:
+    profiles: ["dapi"]
     build: ./fastapi
     image: poc-data-api/fastapi:local
-    container_name: poc-dap-api
+    container_name: poc-dapi-api
     restart: unless-stopped
     depends_on:
       starrocks-init:
         condition: service_completed_successfully
       redis:
         condition: service_healthy
-      dap-redis:
+      dapi-redis:
         condition: service_healthy
     environment:
       STARROCKS_HOST: starrocks
       STARROCKS_PORT: "9030"
-      # Mỗi hệ thống gọi = một user StarRocks dap_sys_<mã> (quyền = bảng của các API được cấp, control plane cấp/thu).
-      # Mật khẩu suy ra bằng HMAC từ DAP_SYSTEM_DB_KEY. dap_runner (không có quyền dữ liệu) chỉ còn là user mặc định.
-      STARROCKS_USER: dap_runner
-      STARROCKS_PASSWORD: ${DAP_RUNNER_PASSWORD:?Thiếu DAP_RUNNER_PASSWORD trong .env}
-      STARROCKS_SYSTEM_USERS: "true"
-      DAP_SYSTEM_DB_KEY: ${DAP_SYSTEM_DB_KEY:?Thiếu DAP_SYSTEM_DB_KEY trong .env}
-      STARROCKS_SYSTEM_POOL_SIZE: "4"
-      API_RELOAD_PROBE: "false"                  # portal đã chạy thử bằng người đăng + user của các hệ thống trước khi ghi file
+      # Người gọi là người dùng SSA. Mọi request chạy bằng MỘT tài khoản dapi_runner (không có quyền dữ liệu, chỉ có
+      # IMPERSONATE trên những người đã được duyệt) + EXECUTE AS <người gọi>: StarRocks/Ranger kiểm quyền của chính
+      # người đó. Mỗi người gọi một pool riêng (EXECUTE AS ... WITH NO REVERT không quay lại được).
+      STARROCKS_USER: dapi_runner
+      STARROCKS_PASSWORD: ${DAPI_RUNNER_PASSWORD:?Thiếu DAPI_RUNNER_PASSWORD trong .env}
+      STARROCKS_IMPERSONATE: "true"
+      STARROCKS_USER_POOL_SIZE: "4"              # tối đa 4 kết nối / người gọi / worker, mở khi cần (QueuePool của SQLAlchemy)
+      STARROCKS_POOL_IDLE_SEC: "600"             # pool không ai mượn 10 phút thì đóng hết kết nối
+      STARROCKS_POOL_RECYCLE_SEC: "1800"         # kết nối quá 30 phút tuổi được thay ở lần mượn kế tiếp
+      API_RELOAD_PROBE: "false"                  # portal đã chạy thử bằng người đăng + từng người được duyệt trước khi ghi file
       STARROCKS_SSL_CA: /ca/ca.crt               # cổng 9030 bật TLS (cert do CA của PoC ký)
       STARROCKS_POOL_SIZE: "8"
       STARROCKS_PREPARED: ${FASTAPI_PREPARED:-true}
@@ -670,15 +671,16 @@ services:
       CACHE_ENABLED: ${FASTAPI_CACHE_ENABLED:-true}
       API_DIR: /app/apis
       API_RELOAD_INTERVAL_SEC: "2"
+      # Token OAuth2 client_credentials của client Keycloak mà người dùng tự tạo trong SSA (lấy ở netserve:9443/oauth/token)
       AUTH_MODE: jwt
       OIDC_ISSUER: ${KEYCLOAK_PUBLIC_URL:-http://localhost:8180}/realms/poc
       OIDC_JWKS_URL: http://keycloak:8080/realms/poc/protocol/openid-connect/certs
-      OIDC_AUDIENCE: dap-api
-      POLICY_REDIS_URL: redis://dap-redis:6379/0
-      TOKEN_URL: ${DAP_PUBLIC_API_URL:-https://netserve:9443}/oauth/token
+      OIDC_AUDIENCE: dapi-api
+      POLICY_REDIS_URL: redis://dapi-redis:6379/0     # dapi:client:<client_id> -> người dùng + API được duyệt (IP, rpm)
+      DAPI_PUBLIC_API_URL: ${DAPI_PUBLIC_API_URL:-https://netserve:9443}
       TRUSTED_PROXY_HOSTS: netserve              # chỉ tin X-Real-IP do netserve ghi
     volumes:
-      - ./fastapi/dap-apis:/app/apis:ro          # portal là nơi duy nhất ghi
+      - ./fastapi/dapi-apis:/app/apis:ro          # portal là nơi duy nhất ghi
       - ./tls/ca.crt:/ca/ca.crt:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
@@ -687,42 +689,42 @@ services:
       retries: 5
     networks:
       poc-net:
-        aliases: [dap-api]
+        aliases: [dapi-api]
 
   # Control plane + portal. Một worker: các vòng nền (đồng bộ chính sách, đọc usage, health check) chạy một bản.
-  dap-portal:
-    profiles: ["dap"]
+  dapi-portal:
+    profiles: ["dapi"]
     build: ./fastapi
     image: poc-data-api/fastapi:local
-    container_name: poc-dap-portal
+    container_name: poc-dapi-portal
     restart: unless-stopped
     command: ["uvicorn", "app.control.app:app", "--host", "0.0.0.0", "--port", "8095", "--workers", "1", "--proxy-headers", "--forwarded-allow-ips", "127.0.0.1"]
     depends_on:
       starrocks-init:
         condition: service_completed_successfully
-      dap-db:
+      dapi-db:
         condition: service_healthy
-      dap-redis:
+      dapi-redis:
         condition: service_healthy
-      dap-api:
+      dapi-api:
         condition: service_started
     environment:
       STARROCKS_HOST: starrocks
       STARROCKS_PORT: "9030"
       # Soạn/chạy thử/đăng: chạy bằng danh tính người dùng (token Keycloak -> user JWT của StarRocks).
-      # Kiểm sức khỏe: chạy bằng user StarRocks của từng hệ thống được cấp API (đúng như Data API chạy).
-      STARROCKS_USER: dap_runner
-      STARROCKS_PASSWORD: ${DAP_RUNNER_PASSWORD:?Thiếu DAP_RUNNER_PASSWORD trong .env}
-      STARROCKS_SYSTEM_USERS: "true"
-      DAP_SYSTEM_DB_KEY: ${DAP_SYSTEM_DB_KEY:?Thiếu DAP_SYSTEM_DB_KEY trong .env}
-      DAP_GRANTOR_PASSWORD: ${DAP_GRANTOR_PASSWORD:?Thiếu DAP_GRANTOR_PASSWORD trong .env}
-      DAP_PROBE_PASSWORD: ${DAP_PROBE_PASSWORD:?Thiếu DAP_PROBE_PASSWORD trong .env}
+      # Kiểm sức khỏe: dapi_runner EXECUTE AS từng người được duyệt API (đúng như Data API chạy).
+      STARROCKS_USER: dapi_runner
+      STARROCKS_PASSWORD: ${DAPI_RUNNER_PASSWORD:?Thiếu DAPI_RUNNER_PASSWORD trong .env}
+      DAPI_GRANTOR_PASSWORD: ${DAPI_GRANTOR_PASSWORD:?Thiếu DAPI_GRANTOR_PASSWORD trong .env}
+      DAPI_PROBE_PASSWORD: ${DAPI_PROBE_PASSWORD:?Thiếu DAPI_PROBE_PASSWORD trong .env}
       # native: GRANT/REVOKE của StarRocks | ranger: policy Apache Ranger (FE phải chạy STARROCKS_ACCESS_CONTROL=ranger)
-      DAP_ACCESS_BACKEND: ${DAP_ACCESS_BACKEND:-native}
-      RANGER_URL: ${DAP_RANGER_URL:-http://ranger-admin:6080}
-      DAP_RANGER_PASSWORD: ${DAP_RANGER_PASSWORD:-}
+      DAPI_ACCESS_BACKEND: ${DAPI_ACCESS_BACKEND:-native}
+      RANGER_URL: ${DAPI_RANGER_URL:-http://ranger-admin:6080}
+      DAPI_RANGER_PASSWORD: ${DAPI_RANGER_PASSWORD:-}
       # Policy mới có hiệu lực sau một chu kỳ tải của plugin trên FE (RANGER_POLL_MS): chạy thử lại trong khoảng này
-      DAP_GRANT_PROPAGATION_SEC: ${DAP_GRANT_PROPAGATION_SEC:-0}
+      DAPI_GRANT_PROPAGATION_SEC: ${DAPI_GRANT_PROPAGATION_SEC:-0}
+      # Client Keycloak người dùng tự tạo: hạn mặc định / tối đa, cảnh báo trước khi hết hạn
+
       STARROCKS_SSL_CA: /ca/ca.crt               # token người dùng chỉ đi qua TLS
       STARROCKS_POOL_SIZE: "2"
       STARROCKS_PREPARED: ${FASTAPI_PREPARED:-true}
@@ -730,22 +732,22 @@ services:
       API_STARTUP_LOAD: "false"
       API_DIR: /app/apis
       HISTORY_DIR: /app/apis-history
-      DATA_API_URL: http://dap-api:8080
-      DAP_DB_URL: postgresql://dap:${DAP_DB_PASSWORD:?Thiếu DAP_DB_PASSWORD trong .env}@dap-db:5432/dap
-      DAP_REDIS_URL: redis://dap-redis:6379/0
-      DAP_PORTAL_URL: http://localhost:${DAP_PORTAL_PORT:-8095}
-      DAP_PUBLIC_API_URL: ${DAP_PUBLIC_API_URL:-https://netserve:9443}
+      DATA_API_URL: http://dapi-api:8080
+      DAPI_DB_URL: postgresql://dapi:${DAPI_DB_PASSWORD:?Thiếu DAPI_DB_PASSWORD trong .env}@dapi-db:5432/dapi
+      DAPI_REDIS_URL: redis://dapi-redis:6379/0
+      DAPI_PORTAL_URL: http://localhost:${DAPI_PORTAL_PORT:-8095}
+      DAPI_PUBLIC_API_URL: ${DAPI_PUBLIC_API_URL:-https://netserve:9443}
       KEYCLOAK_INTERNAL_URL: http://keycloak:8080
       KEYCLOAK_PUBLIC_URL: ${KEYCLOAK_PUBLIC_URL:-http://localhost:8180}
       KEYCLOAK_REALM: poc
-      DAP_PORTAL_CLIENT_SECRET: ${DAP_PORTAL_CLIENT_SECRET:?Thiếu DAP_PORTAL_CLIENT_SECRET trong .env}
-      DAP_CONTROL_CLIENT_SECRET: ${DAP_CONTROL_CLIENT_SECRET:?Thiếu DAP_CONTROL_CLIENT_SECRET trong .env}
+      DAPI_PORTAL_CLIENT_SECRET: ${DAPI_PORTAL_CLIENT_SECRET:?Thiếu DAPI_PORTAL_CLIENT_SECRET trong .env}
+      DAPI_CONTROL_CLIENT_SECRET: ${DAPI_CONTROL_CLIENT_SECRET:?Thiếu DAPI_CONTROL_CLIENT_SECRET trong .env}
     volumes:
-      - ./fastapi/dap-apis:/app/apis             # ghi được: bộ API đang phục vụ
-      - ./fastapi/dap-apis-history:/app/apis-history
+      - ./fastapi/dapi-apis:/app/apis             # ghi được: bộ API đang phục vụ
+      - ./fastapi/dapi-apis-history:/app/apis-history
       - ./tls/ca.crt:/ca/ca.crt:ro
     ports:
-      - "127.0.0.1:${DAP_PORTAL_PORT:-8095}:8095"   # http://localhost:8095/portal/  (chỉ máy nội bộ)
+      - "127.0.0.1:${DAPI_PORTAL_PORT:-8095}:8095"   # http://localhost:8095/portal/  (chỉ máy nội bộ)
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8095/portal/health', timeout=3)"]
       interval: 10s
@@ -755,43 +757,43 @@ services:
     networks:
       - poc-net
 
-  # Tạo/cập nhật client dap-portal + dap-control trong realm poc (cần keycloak đang chạy).
-  dap-keycloak-init:
-    profiles: ["dap"]
+  # Tạo/cập nhật client dapi-portal + dapi-control trong realm poc (cần keycloak đang chạy).
+  dapi-keycloak-init:
+    profiles: ["dapi"]
     image: python:3.12-slim
-    container_name: poc-dap-keycloak-init
+    container_name: poc-dapi-keycloak-init
     restart: "no"
-    command: ["python", "-I", "-X", "utf8", "/dap_keycloak_setup.py"]
+    command: ["python", "-I", "-X", "utf8", "/dapi_keycloak_setup.py"]
     environment:
       KEYCLOAK_INTERNAL_URL: http://keycloak:8080
       KEYCLOAK_REALM: poc
       KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?Thiếu KEYCLOAK_ADMIN_PASSWORD trong .env}
-      DAP_PORTAL_URL: http://localhost:${DAP_PORTAL_PORT:-8095}
-      DAP_PORTAL_CLIENT_SECRET: ${DAP_PORTAL_CLIENT_SECRET:?Thiếu DAP_PORTAL_CLIENT_SECRET trong .env}
-      DAP_CONTROL_CLIENT_SECRET: ${DAP_CONTROL_CLIENT_SECRET:?Thiếu DAP_CONTROL_CLIENT_SECRET trong .env}
+      DAPI_PORTAL_URL: http://localhost:${DAPI_PORTAL_PORT:-8095}
+      DAPI_PORTAL_CLIENT_SECRET: ${DAPI_PORTAL_CLIENT_SECRET:?Thiếu DAPI_PORTAL_CLIENT_SECRET trong .env}
+      DAPI_CONTROL_CLIENT_SECRET: ${DAPI_CONTROL_CLIENT_SECRET:?Thiếu DAPI_CONTROL_CLIENT_SECRET trong .env}
       SSA_SIM_CLIENT_SECRET: ${SSA_SIM_CLIENT_SECRET:-}
     volumes:
-      - ./scripts/dap_keycloak_setup.py:/dap_keycloak_setup.py:ro
+      - ./scripts/dapi_keycloak_setup.py:/dapi_keycloak_setup.py:ro
     networks:
       - poc-net
 
-  # Hệ thống mẫu gọi Data API Platform từ partner-net (token client_credentials qua netserve:9443).
-  #   docker compose run --rm dap-client
-  dap-client:
-    profiles: ["dap"]
+  # Bên gọi mẫu từ partner-net: client_credentials qua netserve:9443/oauth/token rồi gọi API.
+  #   docker compose run --rm -e DAPI_CLIENT_ID=dapi-... -e DAPI_CLIENT_SECRET=... dapi-client
+  dapi-client:
+    profiles: ["dapi"]
     image: python:3.12-slim
-    container_name: poc-dap-client
+    container_name: poc-dapi-client
     restart: "no"
-    command: ["python", "-I", "-X", "utf8", "/app/dap_client.py"]
+    command: ["python", "-I", "-X", "utf8", "/app/dapi_client.py"]
     environment:
-      DAP_URL: ${DAP_PUBLIC_API_URL:-https://netserve:9443}
+      DAPI_URL: ${DAPI_PUBLIC_API_URL:-https://netserve:9443}
       CA_FILE: /ca/ca.crt
-      CLIENT_ID: ${DAP_CLIENT_ID:-}
-      CLIENT_SECRET: ${DAP_CLIENT_SECRET:-}
-      API_PATH: ${DAP_CLIENT_API_PATH:-/v1/kpi/daily}
-      API_QUERY: ${DAP_CLIENT_API_QUERY:-}
+      CLIENT_ID: ${DAPI_CLIENT_ID:-}
+      CLIENT_SECRET: ${DAPI_CLIENT_SECRET:-}
+      API_PATH: ${DAPI_CLIENT_API_PATH:-/v1/kpi/daily}
+      API_QUERY: ${DAPI_CLIENT_API_QUERY:-}
     volumes:
-      - ./partner/dap_client.py:/app/dap_client.py:ro
+      - ./partner/dapi_client.py:/app/dapi_client.py:ro
       - ./tls/ca.crt:/ca/ca.crt:ro
     networks:
       - partner-net
@@ -799,7 +801,7 @@ services:
   # ==========================================
   # 9. NETSERVE (profile netserve): lối vào HTTPS duy nhất cho hệ thống khác trong mạng nội bộ
   #
-  #   [partner-net]  hệ thống ──https──► netserve:9443 ──http──► dap-api:8080 / keycloak (token)   [poc-net]
+  #   [partner-net]  hệ thống ──https──► netserve:9443 ──http──► dapi-api:8080 / keycloak (token)   [poc-net]
   #   (trình duyệt) ───────────────► netserve:8443 ──http──► keycloak:8080
   #
   # Cert do CA riêng của PoC ký (đóng vai CA nội bộ công ty). Lên thật: thay netserve.crt/.key bằng cert IT cấp.
@@ -831,7 +833,7 @@ services:
     ports:
       # Máy host đóng vai máy của DE: cần dòng "127.0.0.1 netserve" trong file hosts
       - "127.0.0.1:8443:8443"
-      - "127.0.0.1:9443:9443"   # Data API Platform (profile dap)
+      - "127.0.0.1:9443:9443"   # Data API Platform (profile dapi)
     healthcheck:
       test: ["CMD-SHELL", "nc -z 127.0.0.1 8443 && nc -z 127.0.0.1 9443"]
       interval: 5s
@@ -900,7 +902,7 @@ services:
   # 9b. APACHE RANGER (profile ranger): mọi quyền đọc trên StarRocks là policy Ranger
   # ==========================================
   # FE StarRocks (access_control=ranger) tải policy của dịch vụ "starrocks" từ ranger-admin, nhóm của user lấy từ
-  # LDAP qua group provider. DAP ghi policy cho từng hệ thống (dap_sys_<mã>) qua REST. Xem README, mục "Quyền là policy Ranger".
+  # LDAP qua group provider. DAPI ghi policy SELECT cho từng người dùng được duyệt + IMPERSONATE cho dapi_runner qua REST. Xem README, mục "Quyền là policy Ranger".
   ranger-db:
     profiles: ["ranger"]
     image: apache/ranger-db:${RANGER_VERSION:-2.9.0}
@@ -953,7 +955,7 @@ services:
       - poc-net
 
   # Một lần (chạy lại được): nạp servicedef + dịch vụ "starrocks", đồng bộ user/nhóm LDAP sang Ranger (thay
-  # ranger-usersync ở PoC), tạo user Ranger cho DAP và các policy nền (chuyển từ GRANT native trong starrocks/init).
+  # ranger-usersync ở PoC), tạo user Ranger cho DAPI và các policy nền (chuyển từ GRANT native trong starrocks/init).
   ranger-init:
     profiles: ["ranger"]
     image: poc-data-api/fastapi:local
@@ -966,7 +968,7 @@ services:
     environment:
       RANGER_URL: http://ranger-admin:6080
       RANGER_ADMIN_PASSWORD: ${RANGER_ADMIN_PASSWORD:?Thiếu RANGER_ADMIN_PASSWORD trong .env}
-      DAP_RANGER_PASSWORD: ${DAP_RANGER_PASSWORD:?Thiếu DAP_RANGER_PASSWORD trong .env}
+      DAPI_RANGER_PASSWORD: ${DAPI_RANGER_PASSWORD:?Thiếu DAPI_RANGER_PASSWORD trong .env}
       LDAP_URL: ldap://openldap:389
       LDAP_BASE_DN: dc=poc,dc=local
       LDAP_BIND_DN: cn=svc-keycloak,ou=services,dc=poc,dc=local

@@ -1,15 +1,17 @@
-"""Lớp bảo vệ của Data API khi chạy như sản phẩm (AUTH_MODE=jwt, profile dap).
+"""Lớp bảo vệ của Data API khi chạy như sản phẩm (AUTH_MODE=jwt, profile dapi).
 
+Người gọi API là NGƯỜI DÙNG (21/12/2026): mỗi người tự tạo client Keycloak trong SSA, lấy token bằng OAuth2
+client_credentials (POST https://netserve:9443/oauth/token) rồi gọi API với "Authorization: Bearer <token>".
 Mỗi request tới một API đã đăng đi qua các bước, theo thứ tự, trước khi chạm StarRocks:
-  1. Bearer token: JWT do Keycloak ký (RS256), đúng issuer, audience "dap-api", còn hạn.
-  2. Chính sách của credential (client_id = claim azp), do control plane ghi vào Redis:
-     credential còn hiệu lực, hệ thống không bị tạm khóa, IP nguồn nằm trong allow-list, API đã được cấp.
-     Đọc Redis mỗi request -> khóa/thu hồi/đổi quyền có hiệu lực ngay, kể cả với token còn hạn.
-  3. Hạn mức, kiểm trong MỘT Lua script nguyên tử: của HỆ THỐNG (mọi credential, mọi API của hệ thống dùng chung),
-     của hệ thống trên RIÊNG API này (nếu admin đặt), và trần đồng thời của API (mọi hệ thống cộng lại,
-     resources.max_concurrency). Mỗi tầng: số request đồng thời, quota ngày, tốc độ (GCRA: rpm + burst).
-     Request bị từ chối không trừ hạn mức nào.
-  4. Sau khi trả lời: nhả slot đồng thời, ghi một dòng usage vào Redis Stream (không ghi header, không ghi token).
+  1. JWT: chữ ký (JWKS của realm), issuer, hạn, audience "dapi-api". client_id = claim azp.
+  2. Chính sách của client, do control plane ghi vào Redis (dapi:client:<client_id>): client chưa thu hồi / hết hạn,
+     token cấp sau lần đặt secret gần nhất (tạo lại secret là token cũ mất hiệu lực ngay), người dùng đã được duyệt
+     dùng API này, IP nguồn nằm trong danh sách IP được duyệt cho đúng API này. Đọc Redis mỗi request -> thu
+     hồi / đổi quyền có hiệu lực ngay, không chờ token hết hạn.
+  3. Tốc độ gọi của người dùng trên API này (rpm + burst, GCRA trong một Lua script nguyên tử). Request bị từ chối
+     không trừ hạn mức.
+  4. Data API chạy SQL bằng tài khoản dapi_runner + EXECUTE AS <người dùng> (StarRocks/Ranger kiểm quyền SELECT của
+     chính người đó). Sau khi trả lời: nhả slot, ghi một dòng usage vào Redis Stream (không ghi header, không ghi token).
 
 Lỗi trả đúng mã (401/403/429/503) với cùng định dạng {"error": {code, message, hint}} như lỗi của Data API,
 429 có Retry-After đúng theo thời điểm được gọi lại. 429 không bị tính là "dò mật khẩu" và không khóa IP.
@@ -21,6 +23,7 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from typing import Any, Callable, Optional
@@ -32,11 +35,11 @@ import redis.asyncio as aioredis
 log = logging.getLogger("data_api.guard")
 
 AUTH_MODE = os.getenv("AUTH_MODE", "none")
+ENABLED = AUTH_MODE == "jwt"
+POLICY_REDIS_URL = os.getenv("POLICY_REDIS_URL", "")
 OIDC_ISSUER = os.getenv("OIDC_ISSUER", "")              # iss trong token: URL công khai của realm
 OIDC_JWKS_URL = os.getenv("OIDC_JWKS_URL", "")          # lấy khoá ký qua kênh nội bộ
-OIDC_AUDIENCE = os.getenv("OIDC_AUDIENCE", "dap-api")
-POLICY_REDIS_URL = os.getenv("POLICY_REDIS_URL", "")
-TOKEN_URL = os.getenv("TOKEN_URL", "")                  # chỉ để ghi vào OpenAPI
+OIDC_AUDIENCE = os.getenv("OIDC_AUDIENCE", "dapi-api")
 TRUSTED_PROXIES = [ipaddress.ip_network(x.strip()) for x in os.getenv("TRUSTED_PROXIES", "").split(",") if x.strip()]
 # Proxy theo tên (IP container đổi mỗi lần tạo lại): phân giải lại mỗi 30s, không chặn event loop
 TRUSTED_PROXY_HOSTS = [x.strip() for x in os.getenv("TRUSTED_PROXY_HOSTS", "").split(",") if x.strip()]
@@ -44,7 +47,7 @@ _proxy_ips: set = set()
 _proxy_resolved_at = 0.0
 POLICY_STALE_SEC = float(os.getenv("POLICY_STALE_SEC", "30"))   # Redis lỗi: dùng chính sách đã đọc trong 30s
 QUOTA_UTC_OFFSET = dt.timedelta(hours=float(os.getenv("QUOTA_UTC_OFFSET_HOURS", "7")))  # quota ngày theo giờ VN
-USAGE_STREAM = "dap:usage"
+USAGE_STREAM = "dapi:usage"
 USAGE_MAXLEN = int(os.getenv("USAGE_STREAM_MAXLEN", "500000"))
 CLOCK_LEEWAY_SEC = 30
 
@@ -57,6 +60,7 @@ class Deny(Exception):
 
 
 # --------------------------------------------------------------------------- JWT
+# Guard nhận token client_credentials; portal dùng chung cho đăng nhập SSO và token người dùng do SSA chuyển sang.
 
 
 class Jwks:
@@ -126,6 +130,9 @@ async def verify_jwt(jwks: Jwks, token: str, audience: str, issuer: str, typ: st
 # Trả: {mã, còn lại, x}; mã 0 = cho qua (x = 1: "còn lại" theo hệ thống, 2: theo grant), 1 = vượt tốc độ, 2 = hết quota
 # ngày, 3 = quá số request đồng thời của hệ thống, 4 = API đang chạy đủ số request đồng thời, 5/6/7 = như 1/2/3 nhưng
 # của grant; khi từ chối x = chờ bao lâu (ms, -1 = tới nửa đêm).
+# Cho qua thì trả thêm số liệu cho header X-DAPI-Usage: {0, còn lại, x, còn lại theo rpm hệ thống, theo rpm grant
+# (-1 = không đặt), số request hôm nay của hệ thống, của grant, số request đang chạy của hệ thống, của grant}.
+# Số request trong ngày luôn được đếm (kể cả khi không đặt quota) để báo cho bên gọi.
 # Kiểm hết rồi mới ghi: request bị từ chối không làm hao hạn mức nào.
 ADMIT_LUA = """
 local t = redis.call('TIME')
@@ -149,11 +156,10 @@ local function gcra(key, rpm, burst)
   if diff > tau then return false, nil, math.ceil(diff - tau), 0 end
   return true, new_tat, diff, math.floor((tau - diff) / T)
 end
-local conc, gconc, aconc = tonumber(ARGV[3]), tonumber(ARGV[11]), tonumber(ARGV[8])
+local conc, gconc = tonumber(ARGV[3]), tonumber(ARGV[11])
 local quota, gquota = tonumber(ARGV[4]), tonumber(ARGV[12])
 if full(KEYS[3], conc) then return {3, 0, 1000} end
 if full(KEYS[7], gconc) then return {7, 0, 1000} end
-if full(KEYS[4], aconc) then return {4, 0, 1000} end
 if spent(KEYS[2], quota) then return {2, 0, -1} end
 if spent(KEYS[6], gquota) then return {6, 0, -1} end
 local ok1, tat1, d1, r1 = gcra(KEYS[1], tonumber(ARGV[1]), tonumber(ARGV[2]))
@@ -163,14 +169,19 @@ if not ok2 then return {5, 0, d2} end
 if tat1 then redis.call('SET', KEYS[1], string.format('%.3f', tat1), 'PX', math.ceil(d1) + 1000) end
 if tat2 then redis.call('SET', KEYS[5], string.format('%.3f', tat2), 'PX', math.ceil(d2) + 1000) end
 local ttl, hold, rid = tonumber(ARGV[7]), tonumber(ARGV[6]), ARGV[5]
-if quota > 0 then redis.call('INCR', KEYS[2]); redis.call('EXPIRE', KEYS[2], ttl) end
-if gquota > 0 then redis.call('INCR', KEYS[6]); redis.call('EXPIRE', KEYS[6], ttl) end
-for i, lim in ipairs({conc, aconc, gconc}) do
-  local key = KEYS[({3, 4, 7})[i]]
-  if lim > 0 then redis.call('ZADD', key, now + hold, rid); redis.call('PEXPIRE', key, hold + 1000) end
+local q1 = redis.call('INCR', KEYS[2]); redis.call('EXPIRE', KEYS[2], ttl)
+local q2 = redis.call('INCR', KEYS[6]); redis.call('EXPIRE', KEYS[6], ttl)
+local inflight = {0, 0}
+for i, lim in ipairs({conc, gconc}) do
+  local key = KEYS[({3, 7})[i]]
+  if lim > 0 then
+    redis.call('ZADD', key, now + hold, rid); redis.call('PEXPIRE', key, hold + 1000)
+    inflight[i] = redis.call('ZCARD', key)
+  end
 end
-if r2 >= 0 and (r1 < 0 or r2 < r1) then return {0, r2, 2} end
-return {0, r1, 1}
+local rem, tier = r1, 1
+if r2 >= 0 and (r1 < 0 or r2 < r1) then rem, tier = r2, 2 end
+return {0, rem, tier, r1, r2, q1, q2, inflight[1], inflight[2]}
 """
 
 
@@ -181,11 +192,29 @@ def _quota_day() -> tuple[str, int]:
     return local.strftime("%Y%m%d"), int((midnight - local).total_seconds()) + 1
 
 
+def _quota_reset_at() -> str:
+    """Nửa đêm kế tiếp theo giờ của quota, ISO 8601 có múi giờ (vd 2026-12-19T00:00:00+07:00)."""
+    tz = dt.timezone(QUOTA_UTC_OFFSET)
+    local = dt.datetime.now(tz)
+    return (local + dt.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+
+
+def usage_header(g: dict, res: list) -> str:
+    """X-DAPI-Usage: hạn mức đã dùng của người gọi trên API này và số request hôm nay (mọi API), để bên gọi tự giảm
+    tốc trước khi bị 429 (như X-Business-Use-Case-Usage của Graph API)."""
+    _, _, _, _, r2, q1, q2, _, _ = res
+    api = {"calls_today": int(q2)}
+    if g.get("rpm") and int(r2) >= 0:
+        api.update(rpm=g["rpm"], rpm_remaining=int(r2))
+    return json.dumps({"api": api, "user": {"calls_today": int(q1)}, "resets_at": _quota_reset_at()},
+                      separators=(",", ":"))
+
+
 # --------------------------------------------------------------------------- guard
 
 
 class Ticket:
-    __slots__ = ("system", "client_id", "api", "rid", "conc_key", "api_conc_key", "grant_conc_key", "headers", "ip", "started")
+    __slots__ = ("user", "client_id", "api", "rid", "conc_key", "grant_conc_key", "headers", "ip", "started")
 
     def __init__(self, **kw: Any) -> None:
         for k in self.__slots__:
@@ -196,13 +225,15 @@ class Guard:
     def __init__(self) -> None:
         self.redis = aioredis.Redis.from_url(POLICY_REDIS_URL, socket_timeout=0.5, socket_connect_timeout=0.5,
                                              decode_responses=True)
-        self.jwks = Jwks(OIDC_JWKS_URL)
         self.admit_script = self.redis.register_script(ADMIT_LUA)
         self.local: dict[str, tuple[Optional[dict], float]] = {}
+        self.jwks = Jwks(OIDC_JWKS_URL)
 
     async def policy(self, client_id: str) -> Optional[dict]:
+        """Bản đã đọc giữ trong bộ nhớ để dùng khi Redis lỗi (tối đa POLICY_STALE_SEC). Token đã qua kiểm chữ ký nên
+        client_id không phải chuỗi tùy ý của bên ngoài."""
         try:
-            raw = await self.redis.get(f"dap:client:{client_id}")
+            raw = await self.redis.get(f"dapi:client:{client_id}")
         except aioredis.RedisError as e:
             hit = self.local.get(client_id)
             if hit and time.monotonic() - hit[1] < POLICY_STALE_SEC:
@@ -210,100 +241,89 @@ class Guard:
                 return hit[0]
             raise Deny(503, "AUTHZ_UNAVAILABLE", "Authorization check unavailable, retry later") from None
         p = json.loads(raw) if raw else None
-        self.local[client_id] = (p, time.monotonic())
+        if p:
+            self.local[client_id] = (p, time.monotonic())
+        else:
+            self.local.pop(client_id, None)
         return p
 
-    async def admit(self, scope: dict, api: str, timeout_sec: int, api_conc: int = 0) -> Ticket:
+    async def admit(self, scope: dict, api: str, timeout_sec: int) -> Ticket:
         await refresh_proxy_hosts()
         ip = client_ip(scope)
         rid = header(scope, b"x-request-id") or str(uuid.uuid4())
         ticket = Ticket(api=api, rid=rid, ip=ip, headers=[], started=time.perf_counter())
-        auth = header(scope, b"authorization") or ""
-        if not auth.lower().startswith("bearer "):
-            raise _attach(Deny(401, "UNAUTHENTICATED", "Missing bearer token",
-                               "Request a token from the token endpoint using OAuth2 client_credentials",
-                               {"WWW-Authenticate": 'Bearer realm="dap"'}), ticket)
+        token = bearer(scope)
+        if not token:
+            raise _attach(Deny(401, "UNAUTHENTICATED", "Missing access token",
+                               "Get a token with your client_id and client_secret (OAuth2 client_credentials) "
+                               "and send it as Authorization: Bearer <token>",
+                               {"WWW-Authenticate": 'Bearer realm="dapi"'}), ticket)
+        bad = {"WWW-Authenticate": 'Bearer realm="dapi", error="invalid_token"'}
         try:
-            claims = await verify_jwt(self.jwks, auth[7:].strip(), OIDC_AUDIENCE, OIDC_ISSUER)
+            claims = await verify_jwt(self.jwks, token, OIDC_AUDIENCE, OIDC_ISSUER)
         except Deny as d:
-            if d.status == 401:
-                d.headers["WWW-Authenticate"] = 'Bearer realm="dap", error="invalid_token"'
-            raise _attach(d, ticket)
+            d.headers = {**bad, **d.headers} if d.status == 401 else d.headers
+            raise _attach(d, ticket) from None
         ticket.client_id = claims.get("azp") or claims.get("client_id")
         p = await self.policy(ticket.client_id) if ticket.client_id else None
         if not p:
-            raise _attach(Deny(401, "UNKNOWN_CLIENT", "Credential is not registered for the Data API"), ticket)
-        ticket.system = p["sys"]
-        if p["st"] == "suspended":
-            raise _attach(Deny(403, "SYSTEM_SUSPENDED", "System is suspended", "Contact the Data API administrator"),
-                          ticket)
-        if p["st"] != "active" or (p.get("exp") and time.time() > p["exp"]):
-            raise _attach(Deny(401, "CREDENTIAL_REVOKED", "Credential revoked or expired",
-                               "Use the newly issued credential"), ticket)
-        if p.get("nbf") and claims.get("iat", 0) < p["nbf"]:
-            raise _attach(Deny(401, "TOKEN_REVOKED", "Token was issued before revocation", "Request a new token"),
-                          ticket)
-        if p.get("ips") and not ip_allowed(ip, p["ips"]):
-            raise _attach(Deny(403, "IP_NOT_ALLOWED", f"IP {ip} is not allowed"), ticket)
-        if api not in p.get("apis", []):
-            raise _attach(Deny(403, "API_NOT_GRANTED", "This API is not granted to the system",
-                               "Ask the administrator to grant access"), ticket)
+            raise _attach(Deny(401, "UNKNOWN_CLIENT", "This client cannot call the Data API",
+                               "Use the client shown in SSA under My API Access", bad), ticket)
+        ticket.user = p["u"]
+        if p["st"] == "revoked":
+            raise _attach(Deny(401, "CLIENT_REVOKED", "Client revoked",
+                               "Ask an administrator for a new client (SSA > Admin > API Access)", bad), ticket)
+        if p["st"] == "expired" or (p.get("exp") is not None and time.time() >= p["exp"]):
+            raise _attach(Deny(401, "CLIENT_EXPIRED", "Client expired",
+                               "Ask an administrator for a new client (SSA > Admin > API Access)", bad), ticket)
+        if claims.get("iat", 0) < p.get("nbf", 0):
+            raise _attach(Deny(401, "TOKEN_REVOKED", "Token was issued before the client secret changed",
+                               "Request a new token with the current secret", bad), ticket)
+        g = (p.get("g") or {}).get(api)
+        if g is None:
+            raise _attach(Deny(403, "API_NOT_GRANTED", f"You have not been granted access to {api}",
+                               "Request access in SSA (API catalog > Request access)"), ticket)
+        if not ip_allowed(ip, g.get("ips") or []):
+            raise _attach(Deny(403, "IP_NOT_ALLOWED", f"IP {ip} is not allowed for {api}",
+                               "Call from an IP approved for this API, or file a request to add it"), ticket)
 
         day, ttl = _quota_day()
-        sysk = p["sys"]
-        g = (p.get("lim") or {}).get(api) or {}
-        ticket.conc_key = f"dap:conc:{sysk}"
-        ticket.api_conc_key = f"dap:aconc:{api}" if api_conc else None
-        ticket.grant_conc_key = f"dap:conc:{sysk}:{api}" if g.get("conc") else None
+        u = p["u"]
         hold_ms = (timeout_sec + 5) * 1000
         try:
-            code, remaining, x = await self.admit_script(
-                keys=[f"dap:rl:{sysk}", f"dap:q:{sysk}:{day}", ticket.conc_key, f"dap:aconc:{api}",
-                      f"dap:rl:{sysk}:{api}", f"dap:q:{sysk}:{api}:{day}", f"dap:conc:{sysk}:{api}"],
-                args=[p.get("rpm", 0), p.get("burst", 1), p.get("conc", 0), p.get("quota") or 0, rid, hold_ms, ttl,
-                      api_conc, g.get("rpm", 0), g.get("burst", 1), g.get("conc", 0), g.get("quota", 0)])
+            # Script hai tầng dùng lại từ bản theo hệ thống: tầng chung (người dùng) chỉ đếm số request hôm nay,
+            # tầng riêng (người dùng trên API này) giữ tốc độ đã duyệt.
+            res = await self.admit_script(
+                keys=[f"dapi:rl:u:{u}", f"dapi:q:u:{u}:{day}", f"dapi:conc:u:{u}", f"dapi:aconc:{api}",
+                      f"dapi:rl:u:{u}:{api}", f"dapi:q:u:{u}:{api}:{day}", f"dapi:conc:u:{u}:{api}"],
+                args=[0, 1, 0, 0, rid, hold_ms, ttl, 0, g.get("rpm", 0), g.get("burst", 1), 0, 0])
         except aioredis.RedisError as e:
-            # Không kiểm được hạn mức: vẫn phục vụ (chính sách quyền đã qua), không giữ slot đồng thời.
-            # Trần bộ nhớ/luồng của API vẫn do StarRocks giữ.
-            log.warning("Redis lỗi khi kiểm hạn mức của %s: %s", sysk, e)
-            ticket.conc_key = ticket.api_conc_key = ticket.grant_conc_key = None
+            # Không kiểm được tốc độ: vẫn phục vụ (quyền đã qua). Trần tài nguyên vẫn do StarRocks giữ.
+            log.warning("Redis lỗi khi kiểm hạn mức của %s: %s", u, e)
             return ticket
-        if code in (1, 2, 3, 5, 6, 7):
-            own = code >= 5                       # hạn mức riêng của hệ thống trên API này
-            lim = g if own else p
-            on = " for this API" if own else ""
-            kind = code - 4 if own else code
-            if kind == 1:
-                raise _attach(Deny(429, "RATE_LIMITED", f"Rate limit of {lim['rpm']} requests per minute{on} exceeded",
-                                   "Slow down and retry after Retry-After seconds",
-                                   {"Retry-After": str(max(1, -(-int(x) // 1000))),
-                                    "RateLimit-Limit": str(lim["rpm"]), "RateLimit-Remaining": "0"}), ticket)
-            if kind == 2:
-                raise _attach(Deny(429, "QUOTA_EXCEEDED", f"Daily quota of {lim['quota']} requests{on} exhausted",
-                                   "The quota resets at midnight", {"Retry-After": str(ttl)}), ticket)
-            raise _attach(Deny(429, "CONCURRENCY_LIMITED", f"Concurrency limit of {lim['conc']} requests{on} reached",
-                               "Wait for in-flight requests to finish", {"Retry-After": "1"}), ticket)
-        if code == 4:
-            # Trần chung của API (mọi hệ thống cộng lại): không phải lỗi của bên gọi -> 503, không phải 429
-            raise _attach(Deny(503, "API_BUSY", f"API is at its limit of {api_conc} concurrent requests",
-                               "Retry after Retry-After seconds", {"Retry-After": "1"}), ticket)
-        rpm = g.get("rpm") if x == 2 else p.get("rpm", 0)   # header theo tầng đang chặt hơn
-        if rpm:
-            ticket.headers = [(b"ratelimit-limit", str(rpm).encode()),
-                              (b"ratelimit-remaining", str(max(0, int(remaining))).encode())]
+        code, remaining, x = res[:3]
+        if code != 0:
+            raise _attach(Deny(429, "RATE_LIMITED", f"Rate limit of {g['rpm']} requests per minute on {api} exceeded",
+                               "Slow down and retry after Retry-After seconds",
+                               {"Retry-After": str(max(1, -(-int(x) // 1000))),
+                                "RateLimit-Limit": str(g["rpm"]), "RateLimit-Remaining": "0"}), ticket)
+        if g.get("rpm"):
+            ticket.headers += [(b"ratelimit-limit", str(g["rpm"]).encode()),
+                               (b"ratelimit-remaining", str(max(0, int(remaining))).encode())]
+        if len(res) >= 9:
+            ticket.headers.append((b"x-dapi-usage", usage_header(g, res).encode()))
         return ticket
 
-    async def finish(self, ticket: Ticket, status: int, code: str = "", cache: str = "") -> None:
+    async def finish(self, ticket: Ticket, status: int, code: str = "", cache: str = "", rows: str = "",
+                     db_ms: str = "") -> None:
         ms = (time.perf_counter() - ticket.started) * 1000
-        event = {"ts": f"{time.time():.3f}", "rid": ticket.rid or "", "sys": ticket.system or "",
+        event = {"ts": f"{time.time():.3f}", "rid": ticket.rid or "", "user": ticket.user or "",
                  "cid": ticket.client_id or "", "api": ticket.api or "", "st": str(status), "code": code,
-                 "ms": f"{ms:.1f}", "ip": ticket.ip or "", "cache": cache}
+                 "ms": f"{ms:.1f}", "ip": ticket.ip or "", "cache": cache, "rows": rows, "db_ms": db_ms}
         try:
             pipe = self.redis.pipeline(transaction=False)
             if ticket.conc_key:
                 pipe.zrem(ticket.conc_key, ticket.rid)
-            if ticket.api_conc_key:
-                pipe.zrem(ticket.api_conc_key, ticket.rid)
             if ticket.grant_conc_key:
                 pipe.zrem(ticket.grant_conc_key, ticket.rid)
             pipe.xadd(USAGE_STREAM, event, maxlen=USAGE_MAXLEN, approximate=True)
@@ -322,6 +342,11 @@ def header(scope: dict, name: bytes) -> Optional[str]:
         if k == name:
             return v.decode("latin-1")
     return None
+
+
+def bearer(scope: dict) -> Optional[str]:
+    auth = (header(scope, b"authorization") or "").strip()
+    return (auth[7:].strip() or None) if auth[:7].lower() == "bearer " else None
 
 
 async def refresh_proxy_hosts() -> None:
@@ -366,6 +391,9 @@ def ip_allowed(ip: str, cidrs: list[str]) -> bool:
 # --------------------------------------------------------------------------- ASGI middleware
 
 
+_DB_TIMING = re.compile(r"\bdb;dur=([\d.]+)")
+
+
 class GuardMiddleware:
     """Chỉ bọc các path của API đã đăng (resolve(path) -> (tên API, timeout, số request song song tối đa của API)
     hoặc None). /health, /openapi.json… đi thẳng."""
@@ -381,9 +409,9 @@ class GuardMiddleware:
         hit = self.resolve(scope["path"])
         if hit is None:
             return await self.app(scope, receive, send)
-        api, timeout_sec, api_conc = hit
+        api, timeout_sec = hit
         try:
-            ticket = await self.guard.admit(scope, api, timeout_sec, api_conc)
+            ticket = await self.guard.admit(scope, api, timeout_sec)
         except Deny as d:
             body = {"error": {k: v for k, v in (("code", d.code), ("message", d.message), ("hint", d.hint)) if v}}
             headers = [(b"content-type", b"application/json")]
@@ -392,27 +420,35 @@ class GuardMiddleware:
             await send({"type": "http.response.body", "body": json.dumps(body, ensure_ascii=False).encode()})
             t = getattr(d, "ticket", None)
             if t is not None:
-                t.conc_key = t.api_conc_key = None
+                t.conc_key = t.grant_conc_key = None
                 await self.guard.finish(t, d.status, d.code)
             return
 
-        # Data API chạy SQL bằng user StarRocks của đúng hệ thống này (STARROCKS_SYSTEM_USERS)
-        scope.setdefault("state", {})["dap_system"] = ticket.system
-        state = {"status": 500, "cache": "", "code": ""}
+        # Data API chạy SQL bằng EXECUTE AS đúng người dùng này (STARROCKS_IMPERSONATE)
+        scope.setdefault("state", {})["dapi_user"] = ticket.user
+        state = {"status": 500, "cache": "", "code": "", "rows": "", "db_ms": ""}
 
         async def send_wrapper(message: dict) -> None:
             if message["type"] == "http.response.start":
                 state["status"] = message["status"]
                 hdrs = list(message.get("headers", []))
                 for k, v in hdrs:
-                    if k.lower() == b"x-cache":
+                    k = k.lower()
+                    if k == b"x-cache":
                         state["cache"] = v.decode()
-                    elif k.lower() == b"x-error-code":
+                    elif k == b"x-error-code":
                         state["code"] = v.decode()
-                message = {**message, "headers": hdrs + ticket.headers + [(b"x-request-id", ticket.rid.encode())]}
+                    elif k == b"x-row-count":
+                        state["rows"] = v.decode()
+                    elif k == b"server-timing" and (m := _DB_TIMING.search(v.decode())):
+                        state["db_ms"] = m.group(1)
+                total = (time.perf_counter() - ticket.started) * 1000
+                message = {**message, "headers": hdrs + ticket.headers + [
+                    (b"x-request-id", ticket.rid.encode()), (b"server-timing", f"total;dur={total:.1f}".encode())]}
             await send(message)
 
         try:
             await self.app(scope, receive, send_wrapper)
         finally:
-            await self.guard.finish(ticket, state["status"], state["code"], state["cache"])
+            await self.guard.finish(ticket, state["status"], state["code"], state["cache"], state["rows"],
+                                    state["db_ms"])

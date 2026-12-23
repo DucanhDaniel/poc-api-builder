@@ -14,12 +14,12 @@ from fastapi import Depends, FastAPI, Request  # noqa: E402
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 
-from . import access, apis, audit, auth, db, jobs, policy, ssa, systems, usage  # noqa: E402
+from . import access, access_requests, apis, audit, auth, catalog, clients, db, jobs, policy, ssa, usage  # noqa: E402
 from . import settings as S  # noqa: E402
 from .auth import User, current_user, require  # noqa: E402
 from .rt import http, redis  # noqa: E402
 
-log = logging.getLogger("dap.portal")
+log = logging.getLogger("dapi.portal")
 UI_DIR = Path(__file__).with_name("ui")
 
 
@@ -61,7 +61,8 @@ async def security_headers(request: Request, call_next):
 app.add_api_route("/portal/auth/login", auth.login, methods=["GET"])
 app.add_api_route("/portal/auth/callback", auth.callback, methods=["GET"])
 app.add_api_route("/portal/auth/logout", auth.logout, methods=["POST"])
-for r in (apis.router, systems.router, usage.router, audit.router, ssa.router):
+for r in (apis.router, catalog.router, access_requests.router, clients.router, usage.router, audit.router,
+          ssa.router):
     app.include_router(r)
 app.mount("/portal/static", StaticFiles(directory=UI_DIR), name="static")
 
@@ -69,8 +70,8 @@ app.mount("/portal/static", StaticFiles(directory=UI_DIR), name="static")
 @app.get("/portal/api/me")
 async def me(user: User = Depends(current_user)) -> dict:
     return {**user.model_dump(), "permissions": sorted(p for p in auth.PERMS if user.can(p)),
-            "public_api_url": S.PUBLIC_API_URL,
-            "token_url": S.TOKEN_URL, "share_caps": S.SHARE_CAPS, "share_defaults": S.SHARE_DEFAULTS}
+            "public_api_url": S.PUBLIC_API_URL, "token_url": f"{S.PUBLIC_API_URL}/oauth/token",
+            "share_defaults": S.SHARE_DEFAULTS}
 
 
 @app.get("/portal/api/overview")
@@ -79,11 +80,14 @@ async def overview(user: User = Depends(require("api.read"))) -> dict:
         SELECT count(*) FILTER (WHERE status = 'published') AS published,
                count(*) FILTER (WHERE status = 'draft') AS drafts,
                count(*) FILTER (WHERE status = 'published' AND health = 'error') AS unhealthy,
-               (SELECT count(*) FROM system WHERE status = 'active') AS systems_active,
-               (SELECT count(*) FROM system WHERE status = 'suspended') AS systems_suspended,
-               (SELECT count(*) FROM credential WHERE status = 'expiring') AS creds_expiring
+               (SELECT count(*) FROM access_request WHERE status = 'pending') AS requests_pending,
+               (SELECT count(DISTINCT username) FROM user_grant) AS users_granted,
+               (SELECT count(*) FROM user_client WHERE status = 'active') AS clients_active
         FROM api""")
     alerts = []
+    if counts["requests_pending"]:
+        alerts.append({"level": "warn", "text": f"{counts['requests_pending']} access request(s) waiting for review",
+                       "link": "#/admin/requests"})
     for r in await db.fetch("SELECT name, health_detail FROM api WHERE status = 'published' AND health = 'error'"):
         alerts.append({"level": "error", "text": f"{r['name']} failed its health check: {r['health_detail']}",
                        "link": f"#/apis/{r['name']}"})
@@ -92,22 +96,18 @@ async def overview(user: User = Depends(require("api.read"))) -> dict:
         text = (f"{r['name']}: owner group {r['owner_group']} has lost access to the data. Transfer ownership."
                 if r["owner_access"] == "lost" else f"{r['name']} has no owner group")
         alerts.append({"level": "warn", "text": text, "link": f"#/apis/{r['name']}"})
-    for r in await db.fetch("SELECT client_id, system_code, expires_at FROM credential WHERE status = 'expiring' "
-                            "AND expires_at < now() + interval '3 days'"):
-        alerts.append({"level": "warn", "text": f"Credential {r['client_id']} expires {r['expires_at']:%d %b %H:%M}",
-                       "link": f"#/systems/{r['system_code']}"})
     for r in await db.fetch("""
-            SELECT a.name, (SELECT count(DISTINCT u.system_code) FROM usage_event u WHERE u.api_name = a.name
+            SELECT a.name, (SELECT count(DISTINCT u.username) FROM usage_event u WHERE u.api_name = a.name
                             AND u.ts > now() - interval '7 days' AND u.status < 400) AS callers
             FROM api a JOIN api_version v ON v.api_name = a.name AND v.state = 'published'
             WHERE a.status = 'published' AND v.spec->>'stability' = 'deprecated'"""):
         if r["callers"]:
             alerts.append({"level": "warn", "text": f"{r['name']} is deprecated but was called by "
-                                                    f"{r['callers']} system(s) in the last 7 days",
+                                                    f"{r['callers']} user(s) in the last 7 days",
                            "link": f"#/apis/{r['name']}"})
     rt = await apis.runtime_status(4)
     if not rt["reachable"]:
-        alerts.append({"level": "error", "text": f"Data API unreachable: {rt['error']}", "link": "#/"})
+        alerts.append({"level": "error", "text": f"Data API unreachable: {rt['error']}", "link": "#/apis"})
     for pid, w in rt["workers"].items():
         if w.get("last_error"):
             alerts.append({"level": "error", "text": f"Data API worker {pid} rejected the API definitions: {w['last_error']}",
@@ -123,13 +123,15 @@ async def health() -> dict:
 
 
 @app.get("/portal/")
-async def index() -> FileResponse:
-    return FileResponse(UI_DIR / "index.html", media_type="text/html; charset=utf-8")
+async def index() -> RedirectResponse:
+    """Portal DAPI cũ đã gỡ (21/12/2026): mọi màn hình nằm trong SSA."""
+    return RedirectResponse("/portal/ssa")
 
 
 @app.get("/portal/ssa")
 async def ssa_page() -> FileResponse:
-    """SSA trên PoC: SQL Editor (lưu query, chạy SQL, Share as API) và Admin › API Access. Xem control/ssa.py."""
+    """SSA trên PoC: SQL Editor, danh mục API, phiếu yêu cầu, client của tôi; admin: duyệt phiếu, quyền gọi API,
+    API đã chia sẻ. Xem control/ssa.py."""
     return FileResponse(UI_DIR / "ssa.html", media_type="text/html; charset=utf-8")
 
 

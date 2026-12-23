@@ -14,9 +14,9 @@ from . import db
 from .auth import User, require
 from .rt import redis, redis_stream
 
-log = logging.getLogger("dap.usage")
+log = logging.getLogger("dapi.usage")
 router = APIRouter(prefix="/portal/api/usage", tags=["usage"])
-STREAM, GROUP = "dap:usage", "portal"
+STREAM, GROUP = "dapi:usage", "portal"
 CONSUMER = f"portal-{os.getpid()}"
 
 
@@ -41,7 +41,7 @@ async def consume_forever() -> None:
             rows, last_used = [], {}
             for _id, f in entries:
                 ts = dt.datetime.fromtimestamp(float(f.get("ts", 0)), dt.timezone.utc)
-                rows.append((ts, f.get("rid"), f.get("sys") or None, f.get("cid") or None, f.get("api") or None,
+                rows.append((ts, f.get("rid"), f.get("user") or None, f.get("cid") or None, f.get("api") or None,
                              int(f.get("st", 0)), f.get("code") or None, float(f.get("ms", 0)), f.get("ip"),
                              f.get("cache") or None))
                 if f.get("cid") and int(f.get("st", 0)) < 400:
@@ -50,10 +50,10 @@ async def consume_forever() -> None:
                 async with c.transaction():
                     async with c.cursor() as cur:
                         await cur.executemany(
-                            "INSERT INTO usage_event (ts, request_id, system_code, client_id, api_name, status, code, "
+                            "INSERT INTO usage_event (ts, request_id, username, client_id, api_name, status, code, "
                             "ms, ip, cache) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)", rows)
                         for cid, ts in last_used.items():
-                            await cur.execute("UPDATE credential SET last_used_at = GREATEST(last_used_at, %s) "
+                            await cur.execute("UPDATE user_client SET last_used_at = GREATEST(last_used_at, %s) "
                                               "WHERE client_id = %s", (ts, cid))
             await redis.xack(STREAM, GROUP, *[e[0] for e in entries])
         except asyncio.CancelledError:
@@ -63,16 +63,16 @@ async def consume_forever() -> None:
             await asyncio.sleep(3)
 
 
-def _where(hours: int, system: str, api: str) -> tuple[str, list]:
-    return ("ts > now() - make_interval(hours => %s) AND (%s = '' OR system_code = %s) AND (%s = '' OR api_name = %s)",
-            [hours, system, system, api, api])
+def _where(hours: int, username: str, api: str) -> tuple[str, list]:
+    return ("ts > now() - make_interval(hours => %s) AND (%s = '' OR username = %s) AND (%s = '' OR api_name = %s)",
+            [hours, username, username, api, api])
 
 
 @router.get("/summary")
-async def summary(hours: int = 24, system: str = "", api: str = "",
+async def summary(hours: int = 24, username: str = "", api: str = "",
                   user: User = Depends(require("usage.read"))) -> dict:
     hours = max(1, min(hours, 24 * 14))
-    w, a = _where(hours, system, api)
+    w, a = _where(hours, username, api)
     totals = await db.fetchrow(f"""
         SELECT count(*) AS calls,
                count(*) FILTER (WHERE status < 400) AS ok,
@@ -91,8 +91,8 @@ async def summary(hours: int = 24, system: str = "", api: str = "",
                count(*) FILTER (WHERE status = 429) AS throttled,
                count(*) FILTER (WHERE status >= 400 AND status <> 429) AS errors
         FROM usage_event WHERE {w} GROUP BY 1 ORDER BY 1""", mins, *a)
-    by_system = await db.fetch(f"""
-        SELECT system_code, count(*) AS calls, count(*) FILTER (WHERE status = 429) AS throttled,
+    by_user = await db.fetch(f"""
+        SELECT username, count(*) AS calls, count(*) FILTER (WHERE status = 429) AS throttled,
                count(*) FILTER (WHERE status >= 400 AND status <> 429) AS errors,
                percentile_cont(0.95) WITHIN GROUP (ORDER BY ms) FILTER (WHERE status < 400) AS p95, max(ts) AS last
         FROM usage_event WHERE {w} GROUP BY 1 ORDER BY 2 DESC LIMIT 50""", *a)
@@ -107,18 +107,18 @@ async def summary(hours: int = 24, system: str = "", api: str = "",
         WHERE {w} AND status >= 400 GROUP BY 1, 2 ORDER BY 3 DESC LIMIT 20""", *a)
     by_ip = await db.fetch(f"""
         SELECT ip, count(*) AS calls, count(*) FILTER (WHERE status IN (401, 403)) AS denied,
-               array_agg(DISTINCT system_code) FILTER (WHERE system_code IS NOT NULL) AS systems
+               array_agg(DISTINCT username) FILTER (WHERE username IS NOT NULL) AS users
         FROM usage_event WHERE {w} GROUP BY 1 ORDER BY 3 DESC, 2 DESC LIMIT 20""", *a)
     return {"hours": hours, "bucket_min": mins, "totals": totals,
-            "series": series, "by_system": by_system, "by_api": by_api, "by_code": by_code, "by_ip": by_ip}
+            "series": series, "by_user": by_user, "by_api": by_api, "by_code": by_code, "by_ip": by_ip}
 
 
 @router.get("/events")
-async def events(limit: int = 100, system: str = "", api: str = "", errors_only: bool = False,
+async def events(limit: int = 100, username: str = "", api: str = "", errors_only: bool = False,
                  user: User = Depends(require("usage.read"))) -> dict:
     limit = max(1, min(limit, 500))
     rows = await db.fetch("""
-        SELECT ts, request_id, system_code, client_id, api_name, status, code, ms, ip, cache FROM usage_event
-        WHERE (%s = '' OR system_code = %s) AND (%s = '' OR api_name = %s) AND (NOT %s OR status >= 400)
-        ORDER BY ts DESC LIMIT %s""", system, system, api, api, errors_only, limit)
+        SELECT ts, request_id, username, client_id, api_name, status, code, ms, ip, cache FROM usage_event
+        WHERE (%s = '' OR username = %s) AND (%s = '' OR api_name = %s) AND (NOT %s OR status >= 400)
+        ORDER BY ts DESC LIMIT %s""", username, username, api, api, errors_only, limit)
     return {"items": rows}

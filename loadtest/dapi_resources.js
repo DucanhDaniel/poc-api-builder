@@ -1,20 +1,20 @@
-// Trần tài nguyên theo API (resources trong định nghĩa API của Data API Platform): API nặng có làm API nhẹ chậm không?
+// Data API Platform: API nặng có làm API nhẹ chậm không?
 //
-// Hai luồng chạy cùng lúc, cùng một hệ thống gọi (hạn mức hệ thống để rất cao để không lẫn vào phép đo):
+// Hai luồng chạy cùng lúc, cùng một người dùng gọi (tốc độ được duyệt để rất cao để không lẫn vào phép đo):
 //   heavy: caller_usage, khoảng ngày 180-366 ngày ngẫu nhiên (GROUP BY trên bảng chi tiết, gần như không trúng cache)
 //   light: kpi_daily_by_province, khoảng ngày ≤ 31 ngày ngẫu nhiên (đọc bảng tổng hợp)
 //
-//   docker compose run --rm -e DAP_CLIENT_ID=sys-... -e DAP_CLIENT_SECRET=... k6 run /scripts/dap_resources.js
+//   docker compose run --rm -e DAPI_TOKEN=<access token của client dapi-*> k6 run /scripts/dapi_resources.js
 //   -e HEAVY_VUS=0          chỉ chạy luồng nhẹ (mốc so sánh)
 //   -e LIGHT_VUS=10 -e HEAVY_VUS=40 -e DURATION=40s
 //
-// Gọi thẳng dap-api trong mạng poc-net (bỏ netserve): hệ thống phải có allow-list IP chứa dải mạng poc-net.
+// Gọi thẳng dapi-api trong mạng poc-net (bỏ netserve): quyền gọi của người dùng phải có IP chứa dải mạng poc-net.
+// Token sống vài phút (CLIENT_TOKEN_LIFESPAN_SEC): đủ cho một lần chạy ngắn.
 import http from 'k6/http';
 import { sleep } from 'k6';
 import { Counter, Trend } from 'k6/metrics';
 
-const DAP = __ENV.DAP_URL || 'http://dap-api:8080';
-const TOKEN_URL = __ENV.TOKEN_URL || 'http://keycloak:8080/realms/poc/protocol/openid-connect/token';
+const DAPI = __ENV.DAPI_URL || 'http://dapi-api:8080';
 const LIGHT_VUS = Number(__ENV.LIGHT_VUS || 10);
 const HEAVY_VUS = Number(__ENV.HEAVY_VUS || 40);
 const DURATION = __ENV.DURATION || '40s';
@@ -33,10 +33,8 @@ if (HEAVY_VUS > 0) scenarios.heavy = { executor: 'constant-vus', vus: HEAVY_VUS,
 export const options = { scenarios, summaryTrendStats: ['avg', 'p(50)', 'p(95)', 'p(99)', 'max'] };
 
 export function setup() {
-  const r = http.post(TOKEN_URL, { grant_type: 'client_credentials', client_id: __ENV.DAP_CLIENT_ID,
-    client_secret: __ENV.DAP_CLIENT_SECRET });
-  if (r.status !== 200) throw new Error(`Không xin được token: ${r.status} ${r.body}`);
-  return { token: r.json('access_token') };  // token sống 5 phút: đủ cho một lượt đo
+  if (!__ENV.DAPI_TOKEN) throw new Error('Thiếu DAPI_TOKEN (access token lấy từ /oauth/token bằng client dapi-* của người dùng)');
+  return { token: __ENV.DAPI_TOKEN };
 }
 
 const pad = n => String(n).padStart(2, '0');
@@ -45,7 +43,7 @@ const day = n => new Date(Date.UTC(2025, 0, 1 + n));
 const PROVINCES = ['Ha Noi', 'Ho Chi Minh', 'Da Nang', 'Hai Phong', 'Can Tho'];
 
 function call(path, token, trend, codes) {
-  const res = http.get(DAP + path, { headers: { Authorization: `Bearer ${token}` }, timeout: '65s' });
+  const res = http.get(DAPI + path, { headers: { Authorization: `Bearer ${token}` }, timeout: '65s' });
   let code = 'OK';
   if (res.status !== 200) {
     try { code = res.json('error.code'); } catch (e) { code = 'OTHER'; }

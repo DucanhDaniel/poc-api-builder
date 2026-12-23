@@ -2,7 +2,7 @@
 
 Dùng chung cho:
   - ranger_bootstrap: nạp servicedef + dịch vụ "starrocks", đồng bộ user/nhóm LDAP, policy nền;
-  - control plane (access.py, DAP_ACCESS_BACKEND=ranger): policy cho user StarRocks của từng hệ thống gọi API.
+  - control plane (access.py, DAPI_ACCESS_BACKEND=ranger): policy cho user StarRocks của từng hệ thống gọi API.
 
 API dùng: public v2 (/service/public/v2/api/...) cho servicedef/dịch vụ/policy; /service/xusers/... cho user/nhóm.
 """
@@ -15,17 +15,17 @@ from urllib.parse import quote
 
 import httpx
 
-log = logging.getLogger("dap.ranger")
+log = logging.getLogger("dapi.ranger")
 
 URL = os.getenv("RANGER_URL", "http://ranger-admin:6080").rstrip("/")
 SERVICE = os.getenv("RANGER_SERVICE", "starrocks")
-# Tài khoản Ranger riêng của DAP (ranger_bootstrap tạo, vai trò ROLE_SYS_ADMIN), không dùng admin
-USER = os.getenv("RANGER_USER", "dap-control-plane")
-PASSWORD = os.getenv("DAP_RANGER_PASSWORD", "")
+# Tài khoản Ranger riêng của DAPI (ranger_bootstrap tạo, vai trò ROLE_SYS_ADMIN), không dùng admin
+USER = os.getenv("RANGER_USER", "dapi-control-plane")
+PASSWORD = os.getenv("DAPI_RANGER_PASSWORD", "")
 
 V2 = "/service/public/v2/api"
-# Nhãn trên mọi policy DAP tạo: SSA / Ranger UI lọc theo nhãn để biết policy nào do DAP quản lý
-LABEL = "dap-managed"
+# Nhãn trên mọi policy DAPI tạo: SSA / Ranger UI lọc theo nhãn để biết policy nào do DAPI quản lý
+LABEL = "dapi-managed"
 
 # Loại đối tượng (api_access.kind) -> resource của servicedef starrocks
 RESOURCE_OF_KIND = {"TABLE": "table", "VIEW": "view", "MATERIALIZED VIEW": "materialized_view"}
@@ -67,7 +67,7 @@ async def list_policies(c: httpx.AsyncClient, service: str = SERVICE, **filters)
 
 
 async def upsert_policy(c: httpx.AsyncClient, policy: dict) -> dict:
-    """Tạo hoặc thay policy theo tên (tên là khóa: DAP đặt tên có quy tắc, xem access._policy_name)."""
+    """Tạo hoặc thay policy theo tên (tên là khóa: DAPI đặt tên có quy tắc, xem access._policy_name)."""
     have = await get_policy(c, policy["name"], policy.get("service", SERVICE))
     body = {"service": SERVICE, "isEnabled": True, "isAuditEnabled": True, **policy}
     if have is None:

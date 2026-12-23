@@ -27,17 +27,17 @@ from starlette.concurrency import run_in_threadpool
 from app import apitools as tools
 from app import main as core
 
-from . import access, audit, db, policy
+from . import access, audit, catalog, db, policy
 from . import settings as S
 from .store import StoreError, store
 from .auth import User, require
 from .rt import http
 
-log = logging.getLogger("dap.apis")
+log = logging.getLogger("dapi.apis")
 router = APIRouter(prefix="/portal/api", tags=["apis"])
 _publish_lock = asyncio.Lock()
 
-OPEN_STATES = ("draft", "in_review", "rejected")   # in_review/rejected: chỉ còn trong dữ liệu cũ
+OPEN_STATES = ("draft",)
 
 
 # --------------------------------------------------------------------------- file + runtime
@@ -105,7 +105,7 @@ def _file_of(files: dict[str, str], name: str) -> Optional[str]:
 def _author(actor) -> tuple[str, str]:
     if isinstance(actor, User):
         return actor.name or actor.username, actor.email or f"{actor.username}@{S.GIT_COMMITTER_EMAIL.split('@')[-1]}"
-    return "DAP control plane", S.GIT_COMMITTER_EMAIL
+    return "DAPI control plane", S.GIT_COMMITTER_EMAIL
 
 
 async def apply_file(name: str, text: Optional[str], expect_path: Optional[str], action: str,
@@ -185,10 +185,10 @@ async def list_apis(q: str = "", mine: bool = False, sort: str = "updated", limi
         args_page = []
     rows = await db.fetch(f"""
         SELECT a.*, o.version AS open_version, o.state AS open_state, o.author AS open_author,
-               (SELECT count(*) FROM system_grant g WHERE g.api_name = a.name) AS systems,
+               (SELECT count(*) FROM user_grant g WHERE g.api_name = a.name) AS users,
                (SELECT count(*) FROM usage_event u WHERE u.api_name = a.name AND u.ts > now() - interval '24 hours'
                   AND u.status < 400) AS calls_24h
-        FROM api a LEFT JOIN api_version o ON o.api_name = a.name AND o.state IN ('draft','in_review','rejected')
+        FROM api a LEFT JOIN api_version o ON o.api_name = a.name AND o.state = 'draft'
         WHERE {w} ORDER BY {order}{page}""", *args, *args_page)
     if limit is None:
         return {"items": rows}
@@ -200,20 +200,19 @@ async def list_apis(q: str = "", mine: bool = False, sort: str = "updated", limi
 async def get_api(name: str, user: User = Depends(require("api.read"))) -> dict:
     api = await _api_or_404(name)
     versions = await db.fetch("SELECT * FROM api_version WHERE api_name = %s ORDER BY version DESC", name)
-    systems = await db.fetch("""
-        SELECT s.code, s.name, s.status, g.granted_at, g.granted_by,
-               (SELECT max(ts) FROM usage_event u WHERE u.system_code = s.code AND u.api_name = %s) AS last_call
-        FROM system_grant g JOIN system s ON s.code = g.system_code WHERE g.api_name = %s ORDER BY s.code""",
-                             name, name)
+    users = await db.fetch("""
+        SELECT g.username, g.rate_per_min, g.ip_allow, g.granted_at, g.granted_by, g.request_id,
+               (SELECT max(ts) FROM usage_event u WHERE u.username = g.username AND u.api_name = %s) AS last_call
+        FROM user_grant g WHERE g.api_name = %s ORDER BY g.username""", name, name)
     open_v = next((v for v in versions if v["state"] in OPEN_STATES), None)
     pub_v = next((v for v in versions if v["state"] == "published"), None)
     breaking = tools.breaking_changes(pub_v["spec"], open_v["spec"]) if (open_v and pub_v) else []
     acc = await db.fetch("SELECT obj, kind, granted_by, granted_at FROM api_access WHERE api_name = %s ORDER BY obj",
                          name)
-    return {"api": api, "versions": [_summary(v) for v in versions], "systems": systems,
+    return {"api": api, "versions": [_summary(v) for v in versions], "users": users,
             "store": {"kind": store.kind, "history_url": store.file_url(f"{name}.yaml")},
             "open": open_v, "published": pub_v, "breaking": breaking,
-            "access": {"objects": acc, "db_users": {x["code"]: core.system_user(x["code"]) for x in systems}}}
+            "access": {"objects": acc}}
 
 
 @router.get("/apis/{name}/versions/{version}")
@@ -277,7 +276,7 @@ async def _db_conflicts(spec: dict) -> Optional[str]:
 
 def as_user(user: User):
     """Danh tính chạy SQL lúc soạn/chạy thử/đăng: chính người dùng (token Keycloak -> user JWT StarRocks), để
-    StarRocks tự cưỡng chế quyền của người đó. None = chạy bằng dap_runner (DAP_USER_IDENTITY=false)."""
+    StarRocks tự cưỡng chế quyền của người đó. None = chạy bằng dapi_runner (DAPI_USER_IDENTITY=false)."""
     if not S.USER_IDENTITY:
         return None
     try:
@@ -366,25 +365,6 @@ async def check(body: SpecIn, user: User = Depends(require("api.edit"))) -> dict
     return await full_check(tools.clean_spec(body.spec), user.username, body.test_params, as_user(user))
 
 
-@router.get("/catalog")
-async def catalog(user: User = Depends(require("api.edit"))) -> dict:
-    """Chỉ liệt kê bảng/view mà người dùng này đọc được."""
-    return {"schemas": await run_in_threadpool(tools.catalog_tables, as_user(user)), "as": user.username}
-
-
-@router.get("/catalog/columns")
-async def catalog_columns(table: str, user: User = Depends(require("api.edit"))) -> dict:
-    sr = as_user(user)
-    try:
-        return {"table": table, "columns": await run_in_threadpool(tools.catalog_columns, table, sr)}
-    except access.IdentityError:
-        raise
-    except ValueError as e:
-        raise HTTPException(400, str(e)) from None
-    except Exception as e:  # noqa: BLE001
-        raise HTTPException(400, f"Could not read columns: {str(e)[:200]}") from None
-
-
 @router.post("/preview")
 async def preview(body: PreviewIn, user: User = Depends(require("api.edit"))) -> dict:
     t0 = asyncio.get_running_loop().time()
@@ -395,13 +375,10 @@ async def preview(body: PreviewIn, user: User = Depends(require("api.edit"))) ->
 
 # Vòng đời (ngừng hỗ trợ, ngày gỡ) chỉ đổi trên trang API: bản mới luôn giữ giá trị của bản đang chạy.
 LIFECYCLE_FIELDS = ("stability", "sunset")
-_RUNTIME_LABEL = {"max_concurrency": "Concurrent requests", "timeout_sec": "Timeout", "mem_mb": "Memory per query",
-                  "dop": "Threads per query"}
-
-
 async def _keep_runtime(name: str, spec: dict, user: User) -> dict:
-    """Trần tài nguyên đặt ngay lúc share: bắt buộc có số request đồng thời. Người không có api.publish chỉ đặt
-    trong S.SHARE_CAPS, hoặc giữ nguyên giá trị quản trị đã đặt cho bản đang chạy (kể cả khi cao hơn trần)."""
+    """Vòng đời (stability, sunset) chỉ người có api.publish đổi; người khác giữ giá trị của bản đang chạy.
+    API không còn trần tài nguyên riêng (17/12): tài nguyên StarRocks theo resource group của hệ thống gọi, tốc độ
+    gọi theo từng grant. Spec cũ còn khoá resources thì bỏ."""
     row = await db.fetchrow("SELECT spec FROM api_version WHERE api_name = %s AND state = 'published'", name)
     live = (row or {}).get("spec") or {}
     admin = user.can("api.publish")
@@ -412,17 +389,7 @@ async def _keep_runtime(name: str, spec: dict, user: User) -> dict:
             spec[f] = live[f]
         else:
             spec.pop(f, None)
-    res = spec.get("resources") or {}
-    if not res.get("max_concurrency"):
-        raise HTTPException(400, "Set the concurrent request limit of the API (Runtime limits)")
-    if not admin:
-        lres = live.get("resources") or {}
-        now = {**res, "timeout_sec": spec.get("timeout_sec") or 60}
-        old = {**lres, "timeout_sec": live.get("timeout_sec") or 60}
-        for k, cap in S.SHARE_CAPS.items():
-            v = now.get(k)
-            if v is not None and v > cap and v != old.get(k):
-                raise HTTPException(403, f"{_RUNTIME_LABEL[k]} above {cap} needs an SSA administrator")
+    spec.pop("resources", None)
     return spec
 
 
@@ -492,7 +459,8 @@ async def discard_draft(name: str, request: Request, user: User = Depends(requir
         if api["published_version"] is None and api["status"] != "retired":
             others = await db.fetchrow("SELECT count(*) AS n FROM api_version WHERE api_name = %s", name, conn=c)
             if others["n"] == 0:
-                await db.execute("DELETE FROM system_grant WHERE api_name = %s", name, conn=c)
+                await db.execute("DELETE FROM user_grant WHERE api_name = %s", name, conn=c)
+                await db.execute("DELETE FROM access_request_item WHERE api_name = %s", name, conn=c)
                 await db.execute("DELETE FROM api WHERE name = %s", name, conn=c)
                 removed_api = True
             else:
@@ -540,9 +508,9 @@ async def resolve_owner(name: str, requested: Optional[str], user: User, spec: d
 async def _publish(name: str, version: int, spec: dict, author: str, actor: User, note: str,
                    request: Request, source_action: str, test_params: dict | None = None, *,
                    sr=None, owner_group: Optional[str] = None, regrant: bool = True) -> dict:
-    """Kiểm lại bằng danh tính người đăng (sr) -> chốt nhóm sở hữu và các bảng SQL đọc -> cấp THÊM quyền cho user
-    StarRocks của các hệ thống đã được cấp API này -> chạy thử bằng user đó -> ghi file -> chờ Data API nạp -> thu
-    quyền thừa -> ghi nhận. regrant=False (chỉ đổi metadata, SQL không đổi): bỏ bước quyền."""
+    """Kiểm lại bằng danh tính người đăng (sr) -> chốt nhóm sở hữu và các bảng SQL đọc -> cấp THÊM SELECT cho những
+    người dùng đã được duyệt API này -> chạy thử như Data API sẽ chạy (dapi_runner EXECUTE AS từng người) -> ghi file ->
+    chờ Data API nạp -> thu quyền thừa -> ghi nhận. regrant=False (chỉ đổi metadata, SQL không đổi): bỏ bước quyền."""
     async with _publish_lock:
         async def fail(stage: str, message: str) -> dict:
             res = tools.err(stage, message)
@@ -556,7 +524,10 @@ async def _publish(name: str, version: int, spec: dict, author: str, actor: User
                              {**result, "at": _now().isoformat()}, name, version)
             return result
         objects: list[str] = result["objects"]
-        systems = await access.systems_of(name)
+        cur = await db.fetchrow("SELECT visible FROM api WHERE name = %s", name)
+        if cur and cur["visible"] and (why := catalog.catalog_problem(name, result["spec"])):
+            return await fail("catalog", why + " Or hide it from the catalog first.")
+        users = await access.users_of(name)
         group: Optional[str] = None
         new_objs: dict[str, str] = {}
         if regrant:
@@ -576,18 +547,18 @@ async def _publish(name: str, version: int, spec: dict, author: str, actor: User
                     return await fail("access", "This StarRocks version does not enforce Ranger SELECT checks on views, "
                                       f"so access to {', '.join(views)} cannot be verified. "
                                       "Query the base tables instead. Requires 4.0.16+ or 4.1.6+.")
-                # Hệ thống đang dùng API: cấp thêm bảng của bản mới (giữ quyền bản cũ tới khi Data API nạp xong),
-                # rồi chạy thử đúng như Data API sẽ chạy cho hệ thống đó
-                await access.sync_systems(systems, actor.username, extra=new_objs)
-                if why := await probe_systems(result["spec"], systems):
+                # Người đang dùng API: cấp thêm bảng của bản mới (giữ quyền bản cũ tới khi Data API nạp xong),
+                # rồi chạy thử đúng như Data API sẽ chạy cho người đó
+                await access.sync_users(users, actor.username, extra=new_objs)
+                if why := await probe_users(result["spec"], users):
                     raise core.ApiDefinitionError(why)
             except (core.ApiDefinitionError, core.ApiError) as e:
                 msg = str(e) if isinstance(e, core.ApiDefinitionError) else f"{e.body.code}: {e.__cause__ or e.body.message}"
                 try:
-                    await access.sync_systems(systems, actor.username)
+                    await access.sync_users(users, actor.username)
                 except core.ApiError:
-                    log.exception("Không thu lại được quyền vừa cấp cho các hệ thống của %s", name)
-                return await fail("access", f"Granting access to client systems failed: {msg}")
+                    log.exception("Không thu lại được quyền vừa cấp cho người dùng của %s", name)
+                return await fail("access", f"Granting access to the API's approved users failed: {msg}")
         text = render_published(result["spec"], version, author, actor.username, note)
         # không ghi được kho: không thay đổi gì trên Data API, vẫn phải thu quyền vừa cấp (bên dưới)
         ok, error, commit = await apply_file(name, text, result["spec"]["path"], "before-publish", actor,
@@ -597,9 +568,9 @@ async def _publish(name: str, version: int, spec: dict, author: str, actor: User
             try:  # thành công: bảng của API = bản mới, thu quyền bản cũ không còn cần; thất bại: về như bản đang chạy
                 if ok:
                     await access.set_api_objects(name, new_objs, actor.username)
-                await access.sync_systems(systems, actor.username)
+                await access.sync_users(users, actor.username)
             except core.ApiError:
-                log.exception("Không đồng bộ được quyền của các hệ thống gọi %s (lần kiểm sau sẽ thấy)", name)
+                log.exception("Không đồng bộ được quyền của người dùng gọi %s (lần kiểm sau sẽ thấy)", name)
         if not ok:
             await db.execute("UPDATE api_version SET check_result = %s WHERE api_name = %s AND version = %s",
                              {"ok": False, "stage": "runtime", "error": error, "at": _now().isoformat()},
@@ -632,7 +603,7 @@ async def _publish(name: str, version: int, spec: dict, author: str, actor: User
                                                                   "path": sp["path"], "objects": objects,
                                                                   "checked_as": getattr(sr, "label", None)},
                               request, conn=c)
-        await policy.publish_systems_using(name)
+        await policy.publish_users_using(name)
         return {"ok": True, "version": version, "path": result["spec"]["path"], "objects": objects,
                 "owner_group": group}
 
@@ -666,7 +637,7 @@ class ConfigIn(BaseModel):
 
 @router.get("/apis/{name}/config")
 async def get_config(name: str, user: User = Depends(require("api.read"))) -> dict:
-    """YAML của bản đang chạy, để sửa trực tiếp (không có dòng chú thích đầu file mà DAP tự ghi khi đăng)."""
+    """YAML của bản đang chạy, để sửa trực tiếp (không có dòng chú thích đầu file mà DAPI tự ghi khi đăng)."""
     pub = await db.fetchrow("SELECT version, spec FROM api_version WHERE api_name = %s AND state = 'published'", name)
     if not pub:
         raise HTTPException(409, "API is not published")
@@ -765,32 +736,23 @@ async def deprecate(name: str, body: DeprecateIn, request: Request,
 
 
 class RuntimeIn(BaseModel):
-    """None = bỏ giới hạn đó (timeout về mặc định 60 s)."""
-    max_concurrency: Optional[int] = Field(None, ge=1, le=1000)
-    timeout_sec: Optional[int] = Field(None, ge=2, le=300)
-    mem_mb: Optional[int] = Field(None, ge=16, le=262144)
-    dop: Optional[int] = Field(None, ge=1, le=64)
+    timeout_sec: int = Field(ge=2, le=300)
     note: str = ""
 
 
 @router.post("/apis/{name}/runtime")
 async def set_runtime(name: str, body: RuntimeIn, request: Request,
                       user: User = Depends(require("api.publish"))) -> dict:
-    """Trần tài nguyên của API (mọi hệ thống cộng lại) và timeout: đăng phiên bản mới chỉ đổi các trường này,
-    SQL không đổi. max_concurrency do guard đếm (vượt: 503 API_BUSY); mem_mb, dop là session variable của StarRocks."""
+    """Đổi timeout của API: đăng phiên bản mới chỉ đổi trường này, SQL không đổi. (Trần tài nguyên theo API đã bỏ:
+    tài nguyên StarRocks theo resource group của hệ thống gọi.)"""
     pub = await db.fetchrow("SELECT * FROM api_version WHERE api_name = %s AND state = 'published'", name)
     if not pub:
         raise HTTPException(409, "API is not published")
     spec = dict(pub["spec"])
-    res = {k: getattr(body, k) for k in ("max_concurrency", "dop", "mem_mb") if getattr(body, k) is not None}
     spec.pop("resources", None)
-    spec.pop("timeout_sec", None)
-    if res:
-        spec["resources"] = res
-    if body.timeout_sec:
-        spec["timeout_sec"] = body.timeout_sec
-    before = {"resources": pub["spec"].get("resources") or None, "timeout_sec": pub["spec"].get("timeout_sec") or 60}
-    after = {"resources": spec.get("resources"), "timeout_sec": spec.get("timeout_sec") or 60}
+    spec["timeout_sec"] = body.timeout_sec
+    before = {"timeout_sec": pub["spec"].get("timeout_sec") or 60}
+    after = {"timeout_sec": body.timeout_sec}
     if before == after:
         return {"ok": True, "changed": False}
     spec = tools.clean_spec(spec)
@@ -799,9 +761,9 @@ async def set_runtime(name: str, body: RuntimeIn, request: Request,
         version = await _next_version(name, c)
         await db.execute("INSERT INTO api_version (api_name, version, spec, yaml, state, source, author, note, "
                          "test_params) VALUES (%s, %s, %s, '', 'failed', 'lifecycle', %s, %s, %s)",
-                         name, version, spec, user.username, body.note or "Runtime limits changed",
+                         name, version, spec, user.username, body.note or "Timeout changed",
                          db.jsonb(pub["test_params"] or {}), conn=c)
-    r = await _publish(name, version, spec, pub["author"], user, body.note or "Runtime limits changed", request,
+    r = await _publish(name, version, spec, pub["author"], user, body.note or "Timeout changed", request,
                        "api.runtime_changed", pub["test_params"], sr=as_user(user), regrant=False)
     return {**r, "changed": True, "before": before, "after": after} if r.get("ok") else r
 
@@ -818,8 +780,7 @@ async def retire(name: str, body: RetireIn, request: Request, user: User = Depen
     api = await _api_or_404(name)
     if api["status"] != "published":
         raise HTTPException(409, "API is not published")
-    systems = [r["system_code"] for r in await db.fetch("SELECT system_code FROM system_grant WHERE api_name = %s",
-                                                        name)]
+    users = await access.users_of(name)
     async with _publish_lock:
         ok, error, _ = await apply_file(name, None, None, "before-retire", user,
                                         f"Retire {name}" + (f"\n\n{body.note}" if body.note else ""))
@@ -828,19 +789,56 @@ async def retire(name: str, body: RetireIn, request: Request, user: User = Depen
         async with db.transaction() as c:
             await db.execute("UPDATE api_version SET state = 'superseded' WHERE api_name = %s AND state = 'published'",
                              name, conn=c)
-            await db.execute("DELETE FROM system_grant WHERE api_name = %s", name, conn=c)
+            await db.execute("DELETE FROM user_grant WHERE api_name = %s", name, conn=c)
+            # Phiếu đang chờ xin API này: không còn gì để duyệt
+            await db.execute("UPDATE access_request_item SET status = 'rejected', note = 'API retired' "
+                             "WHERE api_name = %s AND status = 'pending'", name, conn=c)
             await db.execute("UPDATE api SET status = 'retired', published_version = NULL, updated_at = now(), "
                              "health = NULL WHERE name = %s", name, conn=c)
-            await audit.write(user, "api.retired", "api", name, {"revoked_from": systems, "note": body.note},
+            await audit.write(user, "api.retired", "api", name, {"revoked_from": users, "note": body.note},
                               request, conn=c)
-    for code in systems:
-        await policy.publish_system(code)
-    try:  # hệ thống mất API này -> user StarRocks của nó mất các bảng chỉ API này cần
+    for u in users:
+        await policy.publish_user(u)
+    try:  # người dùng mất API này -> mất SELECT trên các bảng chỉ API này cần
         await access.drop_api_objects(name)
-        await access.sync_systems(systems, user.username)
+        await access.sync_users(users, user.username)
     except core.ApiError:
-        log.exception("Chưa thu được quyền StarRocks của các hệ thống từng gọi %s", name)
-    return {"ok": True, "revoked_from": systems}
+        log.exception("Chưa thu được quyền StarRocks của người dùng từng gọi %s", name)
+    return {"ok": True, "revoked_from": users}
+
+
+class DeleteApiIn(BaseModel):
+    confirm: str
+    note: str = ""
+
+
+@router.post("/apis/{name}/delete")
+async def delete_api(name: str, body: DeleteApiIn, request: Request,
+                     user: User = Depends(require("api.publish"))) -> dict:
+    """Xóa hẳn API đã gỡ (Retire đã ngừng phục vụ và thu mọi grant). Như WSO2: không xóa khi còn bên đang dùng.
+    Xóa định nghĩa, mọi phiên bản và danh sách bảng; giữ audit (chỉ ghi thêm), số liệu gọi cũ và bản YAML backup
+    trong thư mục lịch sử. Tên và path dùng lại được."""
+    if body.confirm != name:
+        raise HTTPException(400, "Type the API name to confirm")
+    async with _publish_lock:
+        async with db.transaction() as c:
+            api = await _api_or_404(name, c, lock=True)
+            if api["status"] != "retired":
+                raise HTTPException(409, "Retire the API before deleting it")
+            if await db.fetchrow("SELECT 1 FROM user_grant WHERE api_name = %s", name, conn=c):
+                raise HTTPException(409, "The API is still granted to a user")
+            await db.execute("DELETE FROM access_request_item WHERE api_name = %s AND request_id IN "
+                             "(SELECT id FROM access_request WHERE status IN ('cancelled', 'rejected'))", name, conn=c)
+            if await db.fetchrow("SELECT 1 FROM access_request_item WHERE api_name = %s", name, conn=c):
+                raise HTTPException(409, "Access requests still refer to this API; it is kept for their history")
+            n = (await db.fetchrow("SELECT count(*) AS n FROM api_version WHERE api_name = %s", name, conn=c))["n"]
+            await db.execute("DELETE FROM api_access WHERE api_name = %s", name, conn=c)
+            await db.execute("DELETE FROM api_version WHERE api_name = %s", name, conn=c)
+            await db.execute("DELETE FROM api WHERE name = %s", name, conn=c)
+            await audit.write(user, "api.deleted", "api", name,
+                              {"versions": n, "path": api["path"], "owner_group": api["owner_group"],
+                               "note": body.note}, request, conn=c)
+    return {"ok": True, "versions_deleted": n}
 
 
 # --------------------------------------------------------------------------- sức khỏe + đối chiếu file
@@ -855,18 +853,18 @@ async def health_check(name: Optional[str] = None) -> list[dict]:
     out = []
     for r in rows:
         owner = await owner_check(r)
-        systems = await access.systems_of(r["name"])
+        users = await access.users_of(r["name"])
         try:
-            # Chạy thử đúng như Data API chạy: bằng user StarRocks của từng hệ thống được cấp. Chưa hệ thống nào thì
+            # Chạy thử đúng như Data API chạy: dapi_runner EXECUTE AS từng người được duyệt. Chưa ai được duyệt thì
             # chạy bằng quyền nhóm sở hữu (vẫn bắt được bảng/view đổi cột).
-            if systems:
-                if why := await probe_systems(r["spec"], systems):
+            if users:
+                if why := await probe_users(r["spec"], users):
                     raise core.ApiDefinitionError(why)
-                runner = access.system_runner(systems[0])
+                runner = access.runner_as(users[0])
             elif owner["owner_access"] == "ok":
                 runner = access.group_runner(owner["owner_group"])
             else:
-                raise core.ApiError(503, "NOT_CHECKED", "No granted system and the owner group has no access, "
+                raise core.ApiError(503, "NOT_CHECKED", "No approved user and the owner group has no access, "
                                                          "so there is no identity to run the check")
             status, detail = "ok", None
             if r["test_params"]:
@@ -884,26 +882,27 @@ async def health_check(name: Optional[str] = None) -> list[dict]:
     return out
 
 
-async def probe_systems(spec: dict, systems: list[str]) -> Optional[str]:
-    """Chạy thử (LIMIT 0) bằng user StarRocks của từng hệ thống. None = mọi hệ thống chạy được; chuỗi = lý do.
-    Ranger: policy mới có hiệu lực sau một chu kỳ tải của plugin -> thử lại trong GRANT_PROPAGATION_SEC."""
+async def probe_users(spec: dict, users: list[str]) -> Optional[str]:
+    """Chạy thử (EXPLAIN + LIMIT 0) bằng dapi_runner EXECUTE AS từng người được duyệt. None = mọi người chạy được;
+    chuỗi = lý do. Ranger: policy mới có hiệu lực sau một chu kỳ tải của plugin -> thử lại trong GRANT_PROPAGATION_SEC."""
     api = core.build_api(core.ApiSpec.model_validate(spec))
-    for code in systems:
+    for u in users:
         deadline = asyncio.get_running_loop().time() + S.GRANT_PROPAGATION_SEC
         while True:
             try:
-                await run_in_threadpool(core.probe_sql, api, access.system_runner(code))
+                await run_in_threadpool(core.probe_sql, api, access.runner_as(u))
                 break
-            except core.ApiDefinitionError as e:
+            except (core.ApiDefinitionError, core.ApiError) as e:
                 if asyncio.get_running_loop().time() >= deadline:
-                    return f"System {code}, user {core.system_user(code)}: {e}"
+                    why = str(e) if isinstance(e, core.ApiDefinitionError) else f"{e.body.code}: {e.body.message}"
+                    return f"User {u}: {why}"
                 await asyncio.sleep(2)
     return None
 
 
 async def owner_check(r: dict) -> dict:
     """Nhóm sở hữu còn đọc được dữ liệu của API không. Mất quyền -> 'lost' + cảnh báo, yêu cầu chuyển chủ sở hữu;
-    KHÔNG cắt API (user của các hệ thống gọi vẫn giữ quyền đã chốt lúc đăng, bên gọi không bị ảnh hưởng)."""
+    KHÔNG cắt API (người dùng đã được duyệt vẫn giữ quyền đã cấp, bên gọi không bị ảnh hưởng)."""
     group = r.get("owner_group")
     if not group:
         state, detail = "unassigned", "No owner group assigned"
@@ -942,7 +941,7 @@ class OwnerIn(BaseModel):
 async def transfer_owner(name: str, body: OwnerIn, request: Request,
                          user: User = Depends(require("api.edit"))) -> dict:
     """Chuyển chủ sở hữu sang nhóm khác. Nhóm mới phải đọc được toàn bộ dữ liệu của API; người chuyển phải thuộc
-    nhóm mới (quản trị thì không cần). Quyền của các hệ thống gọi không đổi (SQL không đổi)."""
+    nhóm mới (quản trị thì không cần). Quyền của người dùng đã được duyệt không đổi (SQL không đổi)."""
     group = body.group.strip()
     if not access.valid_group(group):
         raise HTTPException(400, "Invalid group name")
@@ -962,6 +961,29 @@ async def transfer_owner(name: str, body: OwnerIn, request: Request,
     return {"ok": True, "owner_group": group}
 
 
+class VisibleIn(BaseModel):
+    visible: bool
+
+
+@router.post("/apis/{name}/visibility")
+async def set_visibility(name: str, body: VisibleIn, request: Request,
+                         user: User = Depends(require("api.publish"))) -> dict:
+    """Hiện / ẩn API trong danh mục của người dùng SSA. Ẩn không thu quyền: người đã được duyệt vẫn gọi được, chỉ
+    không ai gửi phiếu xin API này được nữa."""
+    api = await _api_or_404(name)
+    if body.visible and not api["visible"]:
+        pub = await db.fetchrow("SELECT spec FROM api_version WHERE api_name = %s AND state = 'published'", name)
+        if not pub:
+            raise HTTPException(409, "Publish the API before showing it in the catalog")
+        if why := catalog.catalog_problem(name, pub["spec"]):
+            raise HTTPException(400, why)
+    if api["visible"] != body.visible:
+        await db.execute("UPDATE api SET visible = %s, updated_at = now() WHERE name = %s", body.visible, name)
+        await audit.write(user, "api.shown_in_catalog" if body.visible else "api.hidden_from_catalog", "api", name,
+                          {}, request)
+    return {"ok": True, "visible": body.visible}
+
+
 @router.get("/me/groups")
 async def my_groups(user: User = Depends(require("api.edit"))) -> dict:
     """Nhóm người dùng chọn được làm chủ sở hữu (nhóm mặc định trước)."""
@@ -969,9 +991,9 @@ async def my_groups(user: User = Depends(require("api.edit"))) -> dict:
 
 
 async def provision_access() -> list[str]:
-    """Lúc khởi động: ghi lại bảng/view của mọi API đang đăng (API có từ trước, hoặc sửa qua Git), gỡ role dap_api_*
-    của cách làm cũ, chọn nhóm sở hữu cho API chưa có, rồi đưa quyền user StarRocks của mọi hệ thống về đúng các API
-    được cấp. Ghi audit 'system'."""
+    """Lúc khởi động: ghi lại bảng/view của mọi API đang đăng (API có từ trước, hoặc sửa qua Git), chọn
+    nhóm sở hữu cho API chưa có, rồi đưa quyền StarRocks của mọi người dùng về đúng các API
+    được duyệt. Ghi audit 'system'."""
     events: list[str] = []
     rows = await db.fetch("SELECT a.name, a.owner_group, v.spec FROM api a JOIN api_version v "
                           "ON v.api_name = a.name AND v.version = a.published_version WHERE a.status = 'published'")
@@ -982,12 +1004,11 @@ async def provision_access() -> list[str]:
             have = await access.current_objects(name)
             if set(have) != set(refs):
                 # Loại đối tượng đã ghi lúc đăng (đọc bằng danh tính người đăng) thì giữ; chỉ dò khi tập đối tượng
-                # đổi. Ranger: dap_grantor không thấy đối tượng nào -> dò bằng user dò quyền của nhóm sở hữu
+                # đổi. Ranger: dapi_grantor không thấy đối tượng nào -> dò bằng user dò quyền của nhóm sở hữu
                 objects = await access.kinds_of(refs, access.group_runner(r["owner_group"])
                                                 if access.ranger_mode() and r["owner_group"] else None)
                 await access.set_api_objects(name, objects, "system")
                 events.append(f"{name}: reads {sorted(objects)}")
-            await access.drop_legacy_role(name)
             if not r["owner_group"]:
                 for g in S.OWNER_GROUP_CANDIDATES:
                     if not await run_in_threadpool(access.probe_as_group, r["spec"], g):
@@ -1003,13 +1024,13 @@ async def provision_access() -> list[str]:
             events.append(f"{name}: {e}")
         except core.ApiError as e:
             events.append(f"{name}: StarRocks unavailable ({e.body.code}), retry on next start")
-    for r in await db.fetch("SELECT code FROM system ORDER BY code"):
+    for r in await db.fetch("SELECT username FROM user_grant UNION SELECT username FROM user_access ORDER BY 1"):
         try:
-            res = await access.sync_system(r["code"], "system")
+            res = await access.sync_user(r["username"], "system")
             if res["granted"] or res["revoked"]:
-                events.append(f"system {r['code']}: user {res['db_user']} granted {res['granted']}, revoked {res['revoked']}")
+                events.append(f"user {r['username']}: granted {res['granted']}, revoked {res['revoked']}")
         except core.ApiError as e:
-            events.append(f"system {r['code']}: StarRocks access sync failed ({e.body.code})")
+            events.append(f"user {r['username']}: StarRocks access sync failed ({e.body.code})")
     return events
 
 
@@ -1059,7 +1080,7 @@ async def sync_from_files() -> list[str]:
                             "AND v.state = 'published' WHERE a.status = 'published'"):
         if r["name"] not in seen:
             try:
-                await store.write(f"{r['name']}.yaml", r["yaml"], f"Restore {r['name']} from the DAP database",
+                await store.write(f"{r['name']}.yaml", r["yaml"], f"Restore {r['name']} from the DAPI database",
                                   _author(None), "restore")
             except (StoreError, OSError) as e:
                 events.append(f"{r['name']}: restore failed: {e}")

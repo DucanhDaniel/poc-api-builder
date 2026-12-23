@@ -14,7 +14,7 @@
   "eventsExpiration": 604800,
   "enabledEventTypes": ["LOGIN", "LOGIN_ERROR", "CODE_TO_TOKEN", "CODE_TO_TOKEN_ERROR", "CLIENT_LOGIN", "CLIENT_LOGIN_ERROR", "LOGOUT", "REFRESH_TOKEN"],
   "groups": [
-    { "name": "api-admins", "path": "/api-admins" },
+    { "name": "admins", "path": "/admins" },
     { "name": "data-engineers", "path": "/data-engineers" },
     { "name": "api-consumers", "path": "/api-consumers" }
   ],

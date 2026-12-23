@@ -1,8 +1,8 @@
 """SSA (Self Service Analytic) chạy thật trên PoC: query đã lưu, chạy SQL, lịch sử chạy, định dạng SQL.
 
-Đây là phần việc của SSA (sqllab-be), đặt chung tiến trình với control plane DAP cho gọn PoC, nhưng tách riêng:
+Đây là phần việc của SSA (sqllab-be), đặt chung tiến trình với control plane DAPI cho gọn PoC, nhưng tách riêng:
 bảng ssa_query / ssa_run, đường dẫn /portal/api/ssa. Mọi câu SQL chạy bằng chính danh tính StarRocks của người
-dùng (user JWT, Ranger xét user + nhóm), không bao giờ bằng user dịch vụ của DAP.
+dùng (user JWT, Ranger xét user + nhóm), không bao giờ bằng user dịch vụ của DAPI.
 """
 
 import re
@@ -33,14 +33,6 @@ CREATE TABLE IF NOT EXISTS ssa_run (
   id bigserial PRIMARY KEY, ts timestamptz NOT NULL DEFAULT now(), username text NOT NULL, query_id int,
   sql text NOT NULL, status text NOT NULL, rows int, ms real, error text);
 CREATE INDEX IF NOT EXISTS ssa_run_user_ts ON ssa_run (username, ts DESC);
--- Query đã từng chia sẻ thành API trước khi SSA lưu query trên server (mock cũ lưu trong trình duyệt): dựng lại từ
--- SQL nguồn mà DAP giữ, đúng id cũ để liên kết query:<id> còn nguyên.
-INSERT INTO ssa_query (id, owner, name, sql)
-  SELECT DISTINCT ON (substring(source_ref from 7)::int) substring(source_ref from 7)::int, created_by,
-         replace(name, '_', ' '), source_sql
-  FROM api WHERE source_system = 'ssa' AND source_ref ~ '^query:[0-9]+$' AND source_sql IS NOT NULL
-ON CONFLICT (id) DO NOTHING;
-SELECT setval(pg_get_serial_sequence('ssa_query', 'id'), GREATEST(2000, (SELECT COALESCE(max(id), 0) FROM ssa_query)));
 """
 
 MAX_ROWS = 5000
@@ -58,7 +50,7 @@ async def migrate() -> None:
 
 def _runner(user: User):
     if not S.USER_IDENTITY:
-        raise HTTPException(403, "Running SQL requires per-user StarRocks identity (DAP_USER_IDENTITY)")
+        raise HTTPException(403, "Running SQL requires per-user StarRocks identity (DAPI_USER_IDENTITY)")
     try:
         return access.user_runner(user.username, user.token)
     except access.IdentityError as e:

@@ -1,14 +1,14 @@
 """Giả lập SSA (Self-Service Analytics) đăng một câu SQL thành Data API THAY MẶT người dùng.
 
 SSA đã có token Keycloak của người dùng (đăng nhập SSO). Ở đây client `ssa-sim` lấy token bằng password grant
-(CHỈ cho PoC), rồi gọi control API của DAP với `Authorization: Bearer <token người dùng>`. DAP kiểm và chạy thử SQL
+(CHỈ cho PoC), rồi gọi control API của DAPI với `Authorization: Bearer <token người dùng>`. DAPI kiểm và chạy thử SQL
 bằng chính danh tính đó trên StarRocks (user JWT), nên người không đọc được bảng thì không đăng được API trên bảng đó.
 
 Chạy trong mạng poc-data-api-net (trên VPS):
   docker run --rm --network poc-data-api-net -e SSA_SIM_CLIENT_SECRET -e LDAP_USER_PASSWORD \
     -v ./scripts/ssa_sim.py:/ssa.py:ro python:3.12-slim python -I -X utf8 /ssa.py <user> <api_name> <bảng> [nhóm]
   vd: ... /ssa.py binh.tran ssa_cdr_detail iceberg_catalog.telecom.cdr_detail      -> bị từ chối (PII)
-      ... /ssa.py an.nguyen ssa_cdr_detail iceberg_catalog.telecom.cdr_detail api-admins -> đăng được
+      ... /ssa.py an.nguyen ssa_cdr_detail iceberg_catalog.telecom.cdr_detail admins -> đăng được
 Không in token hay secret."""
 import base64
 import json
@@ -19,7 +19,7 @@ import urllib.parse
 import urllib.request
 
 KC = os.environ.get("KEYCLOAK_URL", "http://keycloak:8080") + "/realms/poc/protocol/openid-connect/token"
-PORTAL = os.environ.get("DAP_PORTAL_URL", "http://dap-portal:8095") + "/portal/api"
+PORTAL = os.environ.get("DAPI_PORTAL_URL", "http://dapi-portal:8095") + "/portal/api"
 
 user, name, table = sys.argv[1:4]
 group = sys.argv[4] if len(sys.argv) > 4 else None

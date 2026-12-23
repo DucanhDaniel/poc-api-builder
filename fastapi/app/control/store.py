@@ -1,7 +1,7 @@
 """Nơi lưu bộ YAML Data API đang phục vụ. Control plane là nơi duy nhất ghi; Data API chỉ đọc.
 
   dir  ghi thẳng file vào API_DIR (Data API mount cùng thư mục), bản trước mỗi lần đổi chép sang HISTORY_DIR.
-  git  mỗi thay đổi là MỘT commit (tác giả = người thao tác, committer = tài khoản máy của DAP); git-sync kéo
+  git  mỗi thay đổi là MỘT commit (tác giả = người thao tác, committer = tài khoản máy của DAPI); git-sync kéo
        nhánh về volume chung cho Data API đọc. Viết theo REST API của Gitea. Bản thử Gitea đã gỡ khỏi stack
        (16/12/2026, prod không có Gitea): khi nối Git server của prod (vd. GitLab) thì thêm lớp cùng giao diện
        list/write/file_url/commit_url.
@@ -18,7 +18,7 @@ from typing import Optional
 from . import settings as S
 from .rt import http
 
-log = logging.getLogger("dap.store")
+log = logging.getLogger("dapi.store")
 
 
 class StoreError(Exception):
@@ -114,7 +114,7 @@ class GitStore:
         sha = await self._sha(fname)
         who = {"name": author[0], "email": author[1]}
         body = {"message": message, "branch": S.GIT_BRANCH, "author": who,
-                "committer": {"name": "DAP control plane", "email": S.GIT_COMMITTER_EMAIL}}
+                "committer": {"name": "DAPI control plane", "email": S.GIT_COMMITTER_EMAIL}}
         if text is None:
             if sha is None:
                 return None

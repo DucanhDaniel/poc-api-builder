@@ -1,8 +1,8 @@
-"""ranger-init (profile ranger): dựng phần Ranger mà StarRocks + DAP cần. Chạy lại được, chỉ thêm cái còn thiếu.
+"""ranger-init (profile ranger): dựng phần Ranger mà StarRocks + DAPI cần. Chạy lại được, chỉ thêm cái còn thiếu.
 
   1. servicedef "starrocks" (ranger/ranger-servicedef-starrocks.json, bản nhánh main của StarRocks: có quyền
      select trên view/materialized_view mà bản 3.5 thiếu) và dịch vụ "starrocks" mà FE tải policy về.
-  2. User Ranger "dap-control-plane" (ROLE_SYS_ADMIN) cho control plane DAP ghi policy; DAP không dùng admin.
+  2. User Ranger "dapi-control-plane" (ROLE_SYS_ADMIN) cho control plane DAPI ghi policy; DAPI không dùng admin.
   3. Đồng bộ user + nhóm từ OpenLDAP sang Ranger, thay ranger-usersync (chưa có image chính thức). Production dùng
      ranger-usersync. Ranger chỉ cần biết tên để chọn trong policy; lúc kiểm quyền, nhóm của user do StarRocks gửi
      sang (group provider LDAP của FE), không lấy từ đây.
@@ -21,7 +21,7 @@ import httpx
 
 from . import ranger as R
 
-log = logging.getLogger("dap.ranger_bootstrap")
+log = logging.getLogger("dapi.ranger_bootstrap")
 
 ADMIN_PASSWORD = os.getenv("RANGER_ADMIN_PASSWORD", "")
 SERVICEDEF_FILE = os.getenv("RANGER_SERVICEDEF_FILE", "/ranger/ranger-servicedef-starrocks.json")
@@ -80,16 +80,16 @@ async def ensure_service(c: httpx.AsyncClient) -> None:
     print(f"[ranger-init] dịch vụ {R.SERVICE}: đã tạo")
 
 
-async def ensure_dap_user(c: httpx.AsyncClient) -> None:
-    """User nội bộ của Ranger cho control plane DAP (đăng nhập bằng mật khẩu, quyền ROLE_SYS_ADMIN)."""
+async def ensure_dapi_user(c: httpx.AsyncClient) -> None:
+    """User nội bộ của Ranger cho control plane DAPI (đăng nhập bằng mật khẩu, quyền ROLE_SYS_ADMIN)."""
     async with R.client() as me:
         ok = (await me.get(f"{R.V2}/service/name/{R.SERVICE}")).status_code == 200
     if ok:
         print(f"[ranger-init] user Ranger {R.USER}: đăng nhập được")
         return
     u = await R.get_user(c, R.USER)
-    body = {"name": R.USER, "firstName": "DAP", "lastName": "control plane", "password": R.PASSWORD,
-            "description": "Data API Platform: ghi policy cho user StarRocks của từng hệ thống gọi API",
+    body = {"name": R.USER, "firstName": "DAPI", "lastName": "control plane", "password": R.PASSWORD,
+            "description": "DAPI control plane: ghi policy SELECT / impersonate cho người dùng được duyệt gọi API",
             "userRoleList": ["ROLE_SYS_ADMIN"], "status": 1, "isVisible": 1, "userSource": 0}
     if u is None:
         R._check(await c.post("/service/xusers/secure/users", json=body))
@@ -143,12 +143,23 @@ async def ensure_baseline(c: httpx.AsyncClient) -> None:
             have = await R.get_policy(c, p["merge_into"])
             if have is None:
                 raise SystemExit(f"[ranger-init] không có policy {p['merge_into']!r} để thêm quyền")
-            items = have.get("policyItems") or []
-            add = [i for i in p["policyItems"] if not any(
-                sorted(x.get("users") or []) == sorted(i.get("users") or []) and
-                sorted(x.get("groups") or []) == sorted(i.get("groups") or []) for x in items)]
-            if add:
-                R._check(await c.put(f"{R.V2}/policy/{have['id']}", json={**have, "policyItems": items + add}))
+            items = [dict(x) for x in have.get("policyItems") or []]
+            changed = False
+            for i in p["policyItems"]:
+                same = next((x for x in items if sorted(x.get("users") or []) == sorted(i.get("users") or []) and
+                             sorted(x.get("groups") or []) == sorted(i.get("groups") or [])), None)
+                if same is None:
+                    items.append(i)
+                    changed = True
+                    continue
+                # cùng người nhận: thêm các quyền còn thiếu (baseline thêm quyền mới cho item đã có)
+                types = {a["type"] for a in same.get("accesses") or []}
+                missing = [a for a in i["accesses"] if a["type"] not in types]
+                if missing:
+                    same["accesses"] = (same.get("accesses") or []) + missing
+                    changed = True
+            if changed:
+                R._check(await c.put(f"{R.V2}/policy/{have['id']}", json={**have, "policyItems": items}))
                 made += 1
             else:
                 kept += 1
@@ -164,12 +175,12 @@ async def ensure_baseline(c: httpx.AsyncClient) -> None:
 
 async def main() -> None:
     if not ADMIN_PASSWORD or not R.PASSWORD:
-        raise SystemExit("[ranger-init] thiếu RANGER_ADMIN_PASSWORD / DAP_RANGER_PASSWORD")
+        raise SystemExit("[ranger-init] thiếu RANGER_ADMIN_PASSWORD / DAPI_RANGER_PASSWORD")
     async with R.client("admin", ADMIN_PASSWORD, timeout=60) as c:
         await wait_ready(c)
         await ensure_servicedef(c)
         await ensure_service(c)
-        await ensure_dap_user(c)
+        await ensure_dapi_user(c)
         await sync_ldap(c)
         await ensure_baseline(c)
     print("[ranger-init] xong")

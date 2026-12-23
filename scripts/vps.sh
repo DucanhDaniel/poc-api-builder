@@ -1,17 +1,17 @@
 #!/bin/sh
 # Dev với VPS: sửa code ở máy này, đẩy lên VPS, chạy Docker Compose trên VPS (trừ StarRocks: xem "Tách đôi" bên dưới).
 #
-#   sh scripts/vps.sh sync [--with-apis]   đẩy code (bỏ .git, .env, .backup, reports; mặc định bỏ cả fastapi/dap-apis*
+#   sh scripts/vps.sh sync [--with-apis]   đẩy code (bỏ .git, .env, .backup, reports; mặc định bỏ cả fastapi/dapi-apis*
 #                                          vì portal trên VPS ghi các file đó khi đăng API)
 #   sh scripts/vps.sh env                  đẩy .env (bỏ VPS_*, thêm giá trị riêng của VPS ở cuối)
-#   sh scripts/vps.sh compose <tham số>    docker compose trên VPS, vd: compose --profile dap ps
-#   sh scripts/vps.sh up                   bật phần chạy trên VPS (Keycloak, LDAP, netserve, DAP, relay StarRocks)
-#   sh scripts/vps.sh redeploy             sync + build lại + tạo lại dap-api, dap-portal (thay scripts/dap_redeploy.sh)
-#   sh scripts/vps.sh tunnel               tunnel hai chiều, phải mở thì stack mới chạy:
+#   sh scripts/vps.sh compose <tham số>    docker compose trên VPS, vd: compose --profile dapi ps
+#   sh scripts/vps.sh up                   bật phần chạy trên VPS (Keycloak, LDAP, netserve, DAPI, relay StarRocks)
+#   sh scripts/vps.sh redeploy             sync + build lại + tạo lại dapi-api, dapi-portal (thay scripts/dapi_redeploy.sh)
+#   & 'D:\apps\Git\bin\sh.exe' scripts/vps.sh tunnel               tunnel hai chiều, phải mở thì stack mới chạy:
 #   -------------------------                                         -L 8095 portal, 8443 Keycloak (https://netserve:8443), 9443 Data API,
 #                                               18180 Keycloak nội bộ (StarRocks máy này lấy JWKS),
 #                                               6080 Ranger Admin (FE tải policy), 1389 LDAP (group provider của FE)
-#                                            -R 19030 trên VPS -> StarRocks máy này :9030 (DAP trên VPS truy vấn)
+#                                            -R 19030 trên VPS -> StarRocks máy này :9030 (DAPI trên VPS truy vấn)
 #                                          (máy này cần dòng "127.0.0.1 netserve" trong hosts, như trước)
 #
 # Tách đôi vì CPU của VPS không có AVX2 (StarRocks đòi AVX2): StarRocks + HDFS + Hive chạy ở máy này
@@ -32,17 +32,17 @@ TARGET="$VPS_USER@$VPS_IP"
 
 # Giá trị riêng của VPS, ghi đè .env của máy này
 VPS_ENV_OVERRIDES='COMPOSE_FILE=docker-compose.yml:docker-compose.vps.yml
-COMPOSE_PROFILES=sso,netserve,dap,ranger'
+COMPOSE_PROFILES=sso,netserve,dapi,ranger'
 # Dịch vụ chạy trên VPS, theo thứ tự (--no-deps: không kéo theo starrocks/starrocks-init của máy dev)
-VPS_SERVICES='sr-relay openldap keycloak-db keycloak pki-init netserve redis ranger-db ranger-admin dap-db dap-redis dap-api dap-portal'
+VPS_SERVICES='sr-relay openldap keycloak-db keycloak pki-init netserve redis ranger-db ranger-admin dapi-db dapi-redis dapi-api dapi-portal'
 
 sync_code() {
   excl="--exclude=./.git --exclude=./.env --exclude=./.backup --exclude=./reports --exclude=*/__pycache__"
-  [ "${1:-}" = "--with-apis" ] || excl="$excl --exclude=./fastapi/dap-apis --exclude=./fastapi/dap-apis-history"
+  [ "${1:-}" = "--with-apis" ] || excl="$excl --exclude=./fastapi/dapi-apis --exclude=./fastapi/dapi-apis-history"
   # shellcheck disable=SC2086
-  # dap-portal chạy bằng user nobody: bind mount trên Linux phải cho nobody ghi được (Docker Desktop thì không cần)
-  tar czf - $excl . | $SSH "$TARGET" "mkdir -p $DIR && tar xzf - -C $DIR && cd $DIR && mkdir -p fastapi/dap-apis \
-    fastapi/dap-apis-history && chmod 0777 fastapi/dap-apis fastapi/dap-apis-history"
+  # dapi-portal chạy bằng user nobody: bind mount trên Linux phải cho nobody ghi được (Docker Desktop thì không cần)
+  tar czf - $excl . | $SSH "$TARGET" "mkdir -p $DIR && tar xzf - -C $DIR && cd $DIR && mkdir -p fastapi/dapi-apis \
+    fastapi/dapi-apis-history && chmod 0777 fastapi/dapi-apis fastapi/dapi-apis-history"
   echo "[vps] đã đẩy code lên $TARGET:~/$DIR"
 }
 
@@ -54,7 +54,7 @@ case "${1:-}" in
     echo "[vps] đã đẩy .env (bỏ VPS_*)" ;;
   up) $SSH "$TARGET" "cd $DIR && docker compose up -d --build --no-deps $VPS_SERVICES" ;;
   compose) shift; $SSH "$TARGET" "cd $DIR && docker compose $*" ;;
-  redeploy) sync_code; $SSH "$TARGET" "cd $DIR && sh scripts/dap_redeploy.sh" ;;
+  redeploy) sync_code; $SSH "$TARGET" "cd $DIR && sh scripts/dapi_redeploy.sh" ;;
   tunnel)
     echo "[vps] tunnel: -L 8095 portal, 8443 Keycloak, 9443 Data API, 18180 Keycloak nội bộ, 6080 Ranger, 1389 LDAP; -R VPS:19030 -> StarRocks :9030"
     exec $SSH -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \

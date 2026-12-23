@@ -1,9 +1,10 @@
 """Hệ thống kết nối mẫu gọi Data API Platform (mạng partner-net) qua https://netserve:9443.
 
-Chạy:  docker compose run --rm -e DAP_CLIENT_ID=sys-... -e DAP_CLIENT_SECRET=... dap-client
-Biến môi trường: DAP_URL, CA_FILE, CLIENT_ID, CLIENT_SECRET, API_PATH, API_QUERY.
+Chạy:  docker compose run --rm -e DAPI_CLIENT_ID=dapi-... -e DAPI_CLIENT_SECRET=... dapi-client
+(client_id / client_secret: người dùng tự tạo trong SSA › My API access › Clients)
+Biến môi trường: DAPI_URL, CA_FILE, CLIENT_ID, CLIENT_SECRET, API_PATH, API_QUERY.
 
-DapClient là mẫu cho hệ thống thật (chỉ thư viện chuẩn):
+DapiClient là mẫu cho hệ thống thật (chỉ thư viện chuẩn):
   - OAuth2 client_credentials, cache token, xin lại trước khi hết hạn 30s;
   - 401 -> xin token mới một lần (credential vừa được thay, token bị thu hồi);
   - 429 -> chờ đúng Retry-After rồi thử lại (tối đa 3 lần), không gọi dồn;
@@ -19,7 +20,7 @@ import urllib.parse
 import urllib.request
 
 
-class DapClient:
+class DapiClient:
     def __init__(self, base_url, client_id, client_secret, ca_file, renew_before=30):
         self.base = base_url.rstrip("/")
         self.basic = base64.b64encode(f"{urllib.parse.quote(client_id)}:{urllib.parse.quote(client_secret)}".encode()).decode()
@@ -72,13 +73,13 @@ def _json_or_text(raw):
 
 
 def main():
-    base, ca = os.environ.get("DAP_URL", "https://netserve:9443"), os.environ.get("CA_FILE", "/ca/ca.crt")
+    base, ca = os.environ.get("DAPI_URL", "https://netserve:9443"), os.environ.get("CA_FILE", "/ca/ca.crt")
     cid, secret = os.environ.get("CLIENT_ID", ""), os.environ.get("CLIENT_SECRET", "")
     path = os.environ.get("API_PATH", "/v1/kpi/daily")
     query = dict(urllib.parse.parse_qsl(os.environ.get("API_QUERY", "")))
     if not cid or not secret:
         raise SystemExit("Thiếu CLIENT_ID / CLIENT_SECRET (lấy trong file bàn giao của portal)")
-    c = DapClient(base, cid, secret, ca)
+    c = DapiClient(base, cid, secret, ca)
     st, hdr, body = c.get(path, query)
     keep = ("ratelimit-limit", "ratelimit-remaining", "ratelimit-reset", "x-cache", "x-request-id", "x-stability",
             "deprecation", "sunset", "retry-after")

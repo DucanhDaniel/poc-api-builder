@@ -8,7 +8,7 @@
 </head>
 <body>
   <!-- SSA trên PoC: SQL Editor chạy thật (query lưu trên server, chạy bằng danh tính StarRocks của người dùng) và
-       "Share as API" gọi control API của DAP. SSA thật gọi qua sqllab-be với bearer token của người dùng. -->
+       "Share as API" gọi control API của DAPI. SSA thật gọi qua sqllab-be với bearer token của người dùng. -->
   <div class="shell">
     <div class="brand">
       <span class="logo-mark"><i data-i="db"></i></span>
@@ -38,6 +38,9 @@
         <a class="nav" data-act="queries"><i data-i="file"></i>Queries</a>
         <a class="nav" data-act="history"><i data-i="history"></i>Query History</a>
         <a class="nav" href="#/apis" data-page="apis" id="nav-apis" hidden><i data-i="share"></i>Shared APIs</a>
+        <div class="nav-h">Data APIs</div>
+        <a class="nav" href="#/catalog" data-page="catalog"><i data-i="compass"></i>API Catalog</a>
+        <a class="nav" href="#/my-apis" data-page="my-apis"><i data-i="key"></i>My API Access</a>
         <div class="nav-h">Data</div>
         <a class="nav"><i data-i="table"></i>My Data Table</a>
         <a class="nav"><i data-i="plug"></i>Connections</a>
@@ -46,7 +49,8 @@
         <a class="nav"><i data-i="layers"></i>Spark &amp; Flink Apps</a>
         <div class="nav-h">Admin</div>
         <a class="nav"><i data-i="users"></i>Users</a>
-        <a class="nav" href="#/admin/api-access" data-page="api-access" id="nav-api-access" hidden><i data-i="key"></i>API Access</a>
+        <a class="nav" href="#/admin/requests" data-page="requests" id="nav-requests" hidden><i data-i="chat"></i>API Requests<span class="nav-count" id="nav-req-count" hidden></span></a>
+        <a class="nav" href="#/admin/api-access" data-page="api-access" id="nav-api-access" hidden><i data-i="users"></i>API Access</a>
         <a class="nav"><i data-i="template"></i>Spark Templates</a>
       </nav>
       <div class="side-foot">

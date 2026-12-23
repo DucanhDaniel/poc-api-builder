@@ -1,8 +1,8 @@
 {
   "_comment": [
-    "Policy nền của dịch vụ Ranger 'starrocks', chuyển 1:1 từ các GRANT native trong starrocks/init (04-security.sql, 05-dap-identity.sql, run.sh).",
+    "Policy nền của dịch vụ Ranger 'starrocks', chuyển 1:1 từ các GRANT native trong starrocks/init (04-security.sql, 05-dapi-identity.sql, run.sh).",
     "ranger-init chỉ TẠO policy chưa có (theo tên), không ghi đè: sau khi tạo, policy nền thuộc về người quản trị dữ liệu (sửa trên Ranger UI).",
-    "Policy cho user dap_sys_<mã> của từng hệ thống KHÔNG nằm ở đây: control plane DAP tự tạo (nhãn dap-managed).",
+    "Policy SELECT cho người dùng được duyệt gọi API và policy IMPERSONATE cho dapi_runner KHÔNG nằm ở đây: control plane DAPI tự tạo khi admin duyệt phiếu yêu cầu (nhãn dapi-managed).",
     "Bảng có cột: thêm column=* để khớp cả kiểm quyền mức bảng lẫn mức cột.",
     "merge_into: thêm policyItems vào policy có sẵn (cùng resource) thay vì tạo policy mới."
   ],
@@ -11,7 +11,8 @@
       "api_reader": "profile fastapi: đọc view api_views và bảng telecom",
       "om_reader": "OpenMetadata: thu thập metadata",
       "data_viewer": "User xem dữ liệu chung",
-      "dap_grantor": "DAP control plane: tạo user StarRocks dap_sys_<mã> cho hệ thống gọi API"
+      "dapi_runner": "DAPI Data API: chạy mọi API bằng EXECUTE AS người gọi (policy impersonate do DAPI quản lý), không có quyền dữ liệu",
+      "dapi_grantor": "DAPI control plane: kiểm người được duyệt đã có tài khoản StarRocks (SHOW AUTHENTICATION FOR), không có quyền dữ liệu"
     }
   },
   "policies": [
@@ -20,7 +21,7 @@
       "description": "Đọc mọi view trong api_views (lớp view phục vụ API). Từ GRANT SELECT ON ALL VIEWS IN DATABASE api_views.",
       "policyLabels": ["baseline", "api_views"],
       "resources": {"catalog": {"values": ["default_catalog"]}, "database": {"values": ["api_views"]}, "view": {"values": ["*"]}},
-      "policyItems": [{"groups": ["api-admins"], "users": ["api_reader", "data_viewer"], "accesses": [{"type": "select", "isAllowed": true}]}]
+      "policyItems": [{"users": ["api_reader", "data_viewer"], "accesses": [{"type": "select", "isAllowed": true}]}]
     },
     {
       "name": "nen: api_views.v_kpi_daily_by_province",
@@ -34,14 +35,14 @@
       "description": "Được dùng catalog iceberg_catalog (SET CATALOG, liệt kê database).",
       "policyLabels": ["baseline", "iceberg_catalog"],
       "resources": {"catalog": {"values": ["iceberg_catalog"]}},
-      "policyItems": [{"groups": ["api-admins", "data-engineers"], "users": ["api_reader", "om_reader", "data_viewer"], "accesses": [{"type": "usage", "isAllowed": true}]}]
+      "policyItems": [{"groups": ["data-engineers"], "users": ["api_reader", "om_reader", "data_viewer"], "accesses": [{"type": "usage", "isAllowed": true}]}]
     },
     {
       "name": "nen: iceberg telecom - moi bang",
-      "description": "Mọi bảng telecom trên Iceberg, kể cả chi tiết cuộc gọi có số thuê bao (cdr_detail): chỉ api-admins và user dịch vụ đọc.",
+      "description": "Mọi bảng telecom trên Iceberg, kể cả chi tiết cuộc gọi có số thuê bao (cdr_detail): chỉ user dịch vụ đọc (nhóm admins đọc qua policy \"all - *\").",
       "policyLabels": ["baseline", "iceberg_catalog", "pii"],
       "resources": {"catalog": {"values": ["iceberg_catalog"]}, "database": {"values": ["telecom"]}, "table": {"values": ["*"]}, "column": {"values": ["*"]}},
-      "policyItems": [{"groups": ["api-admins"], "users": ["api_reader", "om_reader", "data_viewer"], "accesses": [{"type": "select", "isAllowed": true}]}]
+      "policyItems": [{"users": ["api_reader", "om_reader", "data_viewer"], "accesses": [{"type": "select", "isAllowed": true}]}]
     },
     {
       "name": "nen: iceberg telecom.cdr_daily",
@@ -49,13 +50,6 @@
       "policyLabels": ["baseline", "iceberg_catalog"],
       "resources": {"catalog": {"values": ["iceberg_catalog"]}, "database": {"values": ["telecom"]}, "table": {"values": ["cdr_daily"]}, "column": {"values": ["*"]}},
       "policyItems": [{"groups": ["data-engineers"], "accesses": [{"type": "select", "isAllowed": true}]}]
-    },
-    {
-      "name": "nen: xmon - moi bang",
-      "description": "Mọi bảng giám sát mạng trong xmon (demo SSA): api-admins đọc.",
-      "policyLabels": ["baseline", "xmon"],
-      "resources": {"catalog": {"values": ["default_catalog"]}, "database": {"values": ["xmon"]}, "table": {"values": ["*"]}, "column": {"values": ["*"]}},
-      "policyItems": [{"groups": ["api-admins"], "accesses": [{"type": "select", "isAllowed": true}]}]
     },
     {
       "name": "nen: xmon.sip_ebs_mapping",
@@ -72,9 +66,62 @@
       "policyItems": [{"groups": ["public"], "accesses": [{"type": "select", "isAllowed": true}]}]
     },
     {
-      "_comment": "Resource system=* đã có policy mặc định 'all - system' (Ranger không cho hai policy trùng resource): thêm item vào đó. dap_grantor tạo/đổi mật khẩu user dap_sys_<mã> và gán role dap_systems (resource group), không có quyền dữ liệu.",
+      "_comment": "Resource system=* đã có policy mặc định 'all - system' (Ranger không cho hai policy trùng resource): thêm item vào đó. dapi_grantor tạo user native cho người gọi API (CREATE USER cần GRANT trên SYSTEM); không có quyền dữ liệu.",
       "merge_into": "all - system",
-      "policyItems": [{"users": ["dap_grantor"], "accesses": [{"type": "grant", "isAllowed": true}]}]
+      "policyItems": [{"users": ["dapi_grantor"], "accesses": [{"type": "grant", "isAllowed": true}]}]
+    },
+    {
+      "_comment": "Nhóm admins toàn quyền như root: thêm một item vào từng policy mặc định \"all - *\" của dịch vụ (Ranger không cho hai policy trùng resource), đúng các quyền mà servicedef cho phép trên loại tài nguyên đó.",
+      "merge_into": "all - catalog",
+      "policyItems": [{"groups": ["admins"], "accesses": [{"type": "usage", "isAllowed": true}, {"type": "create database", "isAllowed": true}, {"type": "drop", "isAllowed": true}, {"type": "alter", "isAllowed": true}]}]
+    },
+    {
+      "merge_into": "all - catalog, database",
+      "policyItems": [{"groups": ["admins"], "accesses": [{"type": "create table", "isAllowed": true}, {"type": "drop", "isAllowed": true}, {"type": "alter", "isAllowed": true}, {"type": "create view", "isAllowed": true}, {"type": "create function", "isAllowed": true}, {"type": "create materialized view", "isAllowed": true}]}]
+    },
+    {
+      "merge_into": "all - catalog, database, table",
+      "policyItems": [{"groups": ["admins"], "accesses": [{"type": "delete", "isAllowed": true}, {"type": "drop", "isAllowed": true}, {"type": "insert", "isAllowed": true}, {"type": "alter", "isAllowed": true}, {"type": "export", "isAllowed": true}, {"type": "update", "isAllowed": true}, {"type": "refresh", "isAllowed": true}]}]
+    },
+    {
+      "merge_into": "all - catalog, database, table, column",
+      "policyItems": [{"groups": ["admins"], "accesses": [{"type": "select", "isAllowed": true}]}]
+    },
+    {
+      "merge_into": "all - catalog, database, view",
+      "policyItems": [{"groups": ["admins"], "accesses": [{"type": "select", "isAllowed": true}, {"type": "drop", "isAllowed": true}, {"type": "alter", "isAllowed": true}]}]
+    },
+    {
+      "merge_into": "all - catalog, database, materialized_view",
+      "policyItems": [{"groups": ["admins"], "accesses": [{"type": "select", "isAllowed": true}, {"type": "refresh", "isAllowed": true}, {"type": "drop", "isAllowed": true}, {"type": "alter", "isAllowed": true}]}]
+    },
+    {
+      "merge_into": "all - catalog, database, function",
+      "policyItems": [{"groups": ["admins"], "accesses": [{"type": "usage", "isAllowed": true}, {"type": "drop", "isAllowed": true}]}]
+    },
+    {
+      "merge_into": "all - global_function",
+      "policyItems": [{"groups": ["admins"], "accesses": [{"type": "usage", "isAllowed": true}, {"type": "drop", "isAllowed": true}]}]
+    },
+    {
+      "merge_into": "all - resource",
+      "policyItems": [{"groups": ["admins"], "accesses": [{"type": "usage", "isAllowed": true}, {"type": "alter", "isAllowed": true}, {"type": "drop", "isAllowed": true}]}]
+    },
+    {
+      "merge_into": "all - resource_group",
+      "policyItems": [{"groups": ["admins"], "accesses": [{"type": "alter", "isAllowed": true}, {"type": "drop", "isAllowed": true}]}]
+    },
+    {
+      "merge_into": "all - storage_volume",
+      "policyItems": [{"groups": ["admins"], "accesses": [{"type": "drop", "isAllowed": true}, {"type": "alter", "isAllowed": true}, {"type": "usage", "isAllowed": true}]}]
+    },
+    {
+      "merge_into": "all - user",
+      "policyItems": [{"groups": ["admins"], "accesses": [{"type": "impersonate", "isAllowed": true}]}]
+    },
+    {
+      "merge_into": "all - system",
+      "policyItems": [{"groups": ["admins"], "accesses": [{"type": "grant", "isAllowed": true}, {"type": "node", "isAllowed": true}, {"type": "create resource", "isAllowed": true}, {"type": "plugin", "isAllowed": true}, {"type": "file", "isAllowed": true}, {"type": "blacklist", "isAllowed": true}, {"type": "operate", "isAllowed": true}, {"type": "create external catalog", "isAllowed": true}, {"type": "repository", "isAllowed": true}, {"type": "create resource group", "isAllowed": true}, {"type": "create global function", "isAllowed": true}, {"type": "create storage volume", "isAllowed": true}]}]
     }
   ]
 }

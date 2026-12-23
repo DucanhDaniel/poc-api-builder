@@ -1,84 +1,89 @@
-"""Đẩy chính sách từ Postgres (nguồn sự thật) xuống Redis (Data API đọc mỗi request).
+"""Đẩy chính sách từ Postgres (nguồn sự thật) xuống Redis (guard của Data API đọc mỗi request).
 
-Một khoá cho mỗi credential: dap:client:<client_id> -> {sys, st, apis, rpm, burst, conc, quota, ips, exp, nbf, lim}
-(lim: hạn mức riêng trên từng API, {api: {rpm, burst, conc, quota}}, chỉ có khi đặt).
-Ghi trong một MULTI nên Data API không bao giờ thấy chính sách nửa cũ nửa mới của một hệ thống.
+Một khoá cho mỗi client Keycloak: dapi:client:<client_id> ->
+  {u: người dùng, st: active | expired | revoked, exp: hạn của client (epoch giây; None = không hạn, từ 23/12),
+   nbf: lần đặt secret gần nhất
+   (token cấp trước đó bị từ chối), g: {api: {rpm, burst, ips}}}
+Client đã thu hồi / hết hạn vẫn giữ REVOKED_TTL để guard trả đúng lý do (CLIENT_REVOKED, CLIENT_EXPIRED). Mọi client
+của một người dùng ghi trong một MULTI: guard không bao giờ thấy quyền nửa cũ nửa mới.
 Đối soát toàn bộ lúc khởi động và mỗi phút: Redis mất dữ liệu hay bị sửa tay thì tự lành; khoá lạ bị xóa.
 """
 
 import json
 import logging
+import time
 
 from . import db
 from .rt import redis
 
-log = logging.getLogger("dap.policy")
+log = logging.getLogger("dapi.policy")
 REVOKED_TTL = 30 * 86400
 
 
-async def _build(code: str) -> dict[str, tuple[dict, int | None]]:
-    sysrow = await db.fetchrow("SELECT * FROM system WHERE code = %s", code)
-    if not sysrow:
-        return {}
-    grants = await db.fetch(
-        "SELECT g.api_name, g.rate_per_min, g.burst, g.concurrency, g.daily_quota FROM system_grant g "
-        "JOIN api a ON a.name = g.api_name WHERE g.system_code = %s AND a.status = 'published' ORDER BY 1", code)
-    apis = [g["api_name"] for g in grants]
-    # Hạn mức riêng trên từng API (chỉ API có đặt): {api: {rpm, burst, conc, quota}}
-    lim = {g["api_name"]: {k: v for k, v in (("rpm", g["rate_per_min"]), ("burst", g["burst"]),
-                                             ("conc", g["concurrency"]), ("quota", g["daily_quota"])) if v}
-           for g in grants if g["rate_per_min"] or g["concurrency"] or g["daily_quota"]}
+def redis_key(client_id: str) -> str:
+    return f"dapi:client:{client_id}"
+
+
+async def grants_of(username: str) -> dict[str, dict]:
+    rows = await db.fetch(
+        "SELECT g.api_name, g.rate_per_min, g.burst, g.ip_allow FROM user_grant g JOIN api a ON a.name = g.api_name "
+        "WHERE g.username = %s AND a.status = 'published' ORDER BY 1", username)
+    return {r["api_name"]: {"rpm": r["rate_per_min"], "burst": r["burst"], "ips": list(r["ip_allow"] or [])}
+            for r in rows}
+
+
+async def _build(username: str) -> dict[str, tuple[dict, int | None]]:
+    """{client_id: (chính sách, TTL giây hoặc None)} của mọi client của người dùng."""
+    g = await grants_of(username)
+    now = time.time()
     out: dict[str, tuple[dict, int | None]] = {}
-    for c in await db.fetch("SELECT * FROM credential WHERE system_code = %s", code):
+    for c in await db.fetch("SELECT * FROM user_client WHERE username = %s", username):
+        exp = int(c["expires_at"].timestamp()) if c["expires_at"] else None
         if c["status"] == "revoked":
-            st, ttl = "revoked", REVOKED_TTL
-        elif sysrow["status"] == "suspended":
-            st, ttl = "suspended", None
+            st, ttl = "revoked", int((c["revoked_at"].timestamp() if c["revoked_at"] else now) + REVOKED_TTL - now)
+        elif c["status"] == "expired" or (exp is not None and exp <= now):
+            st, ttl = "expired", int((exp or now) + REVOKED_TTL - now)
         else:
-            st, ttl = "active", None
-        p = {"sys": code, "st": st, "apis": apis, "rpm": sysrow["rate_per_min"], "burst": sysrow["burst"],
-             "conc": sysrow["concurrency"], "quota": sysrow["daily_quota"], "ips": list(sysrow["ip_allow"] or [])}
-        if lim:
-            p["lim"] = lim
-        if c["expires_at"] and c["status"] != "revoked":
-            p["exp"] = int(c["expires_at"].timestamp())
-        if sysrow["tokens_not_before"]:
-            p["nbf"] = int(sysrow["tokens_not_before"].timestamp())
-        out[c["client_id"]] = (p, ttl)
+            st, ttl = "active", None                           # client không hạn; đối soát mỗi phút giữ đúng
+        if ttl is not None and ttl <= 0:
+            continue
+        out[c["client_id"]] = ({"u": username, "st": st, "exp": exp, "nbf": int(c["secret_at"].timestamp()),
+                                "g": g if st == "active" else {}}, ttl)
     return out
 
 
-async def publish_system(code: str) -> int:
-    entries = await _build(code)
-    if not entries:
-        return 0
+async def _write(entries: dict[str, tuple[dict, int | None]]) -> None:
     pipe = redis.pipeline(transaction=True)
     for cid, (p, ttl) in entries.items():
-        pipe.set(f"dap:client:{cid}", json.dumps(p, separators=(",", ":")), ex=ttl)
+        pipe.set(redis_key(cid), json.dumps(p, separators=(",", ":")), ex=ttl)
     await pipe.execute()
+
+
+async def publish_user(username: str) -> int:
+    entries = await _build(username)
+    if entries:
+        await _write(entries)
     return len(entries)
 
 
-async def publish_systems_using(api_name: str) -> None:
-    for r in await db.fetch("SELECT DISTINCT system_code FROM system_grant WHERE api_name = %s", api_name):
-        await publish_system(r["system_code"])
+async def publish_users_using(api_name: str) -> None:
+    for r in await db.fetch("SELECT DISTINCT username FROM user_grant WHERE api_name = %s", api_name):
+        await publish_user(r["username"])
+
+
+async def forget(client_id: str) -> None:
+    await redis.delete(redis_key(client_id))
 
 
 async def reconcile() -> dict:
     known: set[str] = set()
-    for r in await db.fetch("SELECT code FROM system"):
-        entries = await _build(r["code"])
-        known |= set(entries)
+    for r in await db.fetch("SELECT DISTINCT username FROM user_client"):
+        entries = await _build(r["username"])
+        known |= {redis_key(cid) for cid in entries}
         if entries:
-            pipe = redis.pipeline(transaction=True)
-            for cid, (p, ttl) in entries.items():
-                pipe.set(f"dap:client:{cid}", json.dumps(p, separators=(",", ":")), ex=ttl)
-            await pipe.execute()
-    stray = []
-    async for key in redis.scan_iter(match="dap:client:*", count=500):
-        if key.split(":", 2)[2] not in known:
-            stray.append(key)
+            await _write(entries)
+    stray = [k async for k in redis.scan_iter(match="dapi:client:*", count=500) if k not in known]
     if stray:
         await redis.delete(*stray)
-        log.warning("Xóa %d chính sách không có trong DB: %s", len(stray), stray[:5])
-    return {"credentials": len(known), "removed": len(stray)}
+        log.warning("Xóa %d chính sách không có trong DB", len(stray))
+    return {"clients": len(known), "removed": len(stray)}

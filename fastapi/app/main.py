@@ -3,7 +3,9 @@
 Mỗi file YAML trong API_DIR là một endpoint GET cố định (thêm/sửa/xóa file là có hiệu lực sau vài giây, không restart):
   - sinh Pydantic model cho query param và response -> OpenAPI chặt kiểu
   - SQL template dùng tham số đặt tên (:from_date) -> chuyển sang prepared statement
-  - framework tự thêm LIMIT (limit + 1) để trả has_more, keyset qua cursor
+  - framework tự thêm LIMIT (limit + 1) để trả has_more, keyset qua cursor (SQL tự lọc :_after, hoặc framework bọc
+    SQL theo pagination.key: một hoặc vài cột)
+  - mỗi response có X-Row-Count và Server-Timing (thời gian SQL); guard thêm X-DAPI-Usage (hạn mức đã dùng)
   - chặn khoảng ngày, timeout (API > StarRocks query_timeout), cache Redis
 """
 
@@ -13,7 +15,6 @@ import csv
 import datetime as dt
 import decimal
 import hashlib
-import hmac
 import io
 import json
 import logging
@@ -22,7 +23,7 @@ import re
 import struct
 import threading
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, Literal, Optional
@@ -35,10 +36,12 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse, Response
-from mysql.connector import pooling
 from mysql.connector.constants import FieldType
 from mysql.connector.protocol import MySQLProtocol
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, create_model, model_validator
+from sqlalchemy import exc as sa_exc
+from sqlalchemy.dialects.mysql.mysqlconnector import MySQLDialect_mysqlconnector
+from sqlalchemy.pool import QueuePool
 from starlette.concurrency import run_in_threadpool
 
 from app import guard
@@ -71,6 +74,12 @@ STARROCKS_TLS: dict[str, Any] = (
 )
 STARROCKS.update(STARROCKS_TLS)
 POOL_SIZE = int(os.getenv("STARROCKS_POOL_SIZE", "8"))
+# Vòng đời kết nối trong pool (StarRocks bên dưới). RECYCLE phải nhỏ hơn wait_timeout của StarRocks và idle timeout
+# của mạng giữa hai bên (Istio/Envoy, firewall), để kết nối được thay trước khi bị cắt ngầm.
+POOL_RECYCLE_SEC = int(os.getenv("STARROCKS_POOL_RECYCLE_SEC", "1800"))
+POOL_IDLE_SEC = int(os.getenv("STARROCKS_POOL_IDLE_SEC", "600"))            # không ai mượn quá chừng này: đóng cả pool
+POOL_SWEEP_INTERVAL_SEC = float(os.getenv("STARROCKS_POOL_SWEEP_SEC", "60"))
+POOL_ACQUIRE_TIMEOUT_SEC = float(os.getenv("STARROCKS_POOL_ACQUIRE_TIMEOUT_SEC", "5"))  # hết chỗ quá lâu: 503 BUSY
 USE_PREPARED = os.getenv("STARROCKS_PREPARED", "true").lower() in ("1", "true", "yes")
 TIMEOUT_MARGIN_SEC = int(os.getenv("STARROCKS_TIMEOUT_MARGIN_SEC", "5"))
 API_DIR = Path(os.getenv("API_DIR", "/app/apis"))
@@ -88,6 +97,8 @@ TYPES: dict[str, type] = {
 }
 RESERVED_PARAMS = {"limit", "cursor"}
 KEYSET_PARAM = "_after"
+KEYSET_WRAP_PARAM = "_k"   # khóa bọc SQL: :_k0, :_k1… (tên bắt đầu "_" không trùng tham số của API)
+MAX_KEYSET_COLUMNS = 4
 SNAPSHOT_PLACEHOLDER = "{snapshot_clause}"
 
 # --------------------------------------------------------------------------- SQL template
@@ -137,18 +148,24 @@ class ParamSpec(BaseModel):
 
 
 class PaginationSpec(BaseModel):
+    """Phân trang keyset, hai kiểu:
+      - SQL tự lọc ':_after' (viết tay, vd cdr_detail): một cột khóa, `initial` là :_after của trang đầu.
+      - SQL không có ':_after' (API chia sẻ từ SSA): framework bọc SQL thành
+        SELECT * FROM (<sql>) WHERE (khóa) > (cursor) ORDER BY khóa LIMIT n+1. Khóa là một cột hoặc vài cột mà TỔ HỢP
+        là duy nhất và không NULL (vd các cột GROUP BY); người viết SQL không phải sửa gì."""
     model_config = ConfigDict(extra="forbid")
-    key: str  # cột duy nhất, tăng dần, có trong response
-    initial: Any = 0  # giá trị :_after cho trang đầu
+    key: str | list[str]  # cột (hoặc các cột) khóa, có trong response, tăng dần theo đúng thứ tự này
+    initial: Any = 0  # chỉ kiểu ':_after': giá trị :_after cho trang đầu
+
+    @property
+    def keys(self) -> list[str]:
+        return [self.key] if isinstance(self.key, str) else list(self.key)
 
 
 class ResourceSpec(BaseModel):
-    """Trần tài nguyên của MỘT API, áp cho mọi hệ thống gọi nó.
-    max_concurrency: guard (AUTH_MODE=jwt) đếm trong Redis, dùng chung mọi worker/bản chạy; vượt thì 503 API_BUSY,
-      request không chạm StarRocks. Không có guard (profile fastapi) thì không áp.
-    dop, mem_mb: đặt thành session variable của StarRocks (pipeline_dop, query_mem_limit) trên đúng kết nối chạy câu
-      SQL. StarRocks tự cưỡng chế: vượt bộ nhớ thì giết truy vấn, API trả 422 QUERY_RESOURCE_LIMIT.
-    Trần của cả API ≈ max_concurrency × (dop luồng, mem_mb) mỗi BE."""
+    """Session variable của StarRocks đặt trên kết nối chạy câu (pipeline_dop, query_mem_limit); None = mặc định.
+    API không đặt trần tài nguyên riêng; cô lập tài nguyên chưa làm trong PoC (21/12). Tốc độ gọi do guard theo
+    từng quyền (người dùng × API)."""
     model_config = ConfigDict(extra="forbid")
     max_concurrency: Optional[int] = Field(None, ge=1, le=1000)
     dop: Optional[int] = Field(None, ge=1, le=64)
@@ -170,7 +187,7 @@ class ApiSpec(BaseModel):
     date_range: Optional[tuple[str, str]] = None
     max_date_range_days: Optional[int] = Field(None, ge=1)
     cache_ttl_sec: int = Field(0, ge=0)
-    resources: Optional[ResourceSpec] = None
+    resources: Optional[dict] = None   # chỉ để nạp spec cũ (trước 17/12); không dùng
     pagination: Optional[PaginationSpec] = None
     # Vòng đời (học từ Fusio): deprecated -> mọi phản hồi có Deprecation + Sunset (RFC 8594) để bên gọi kịp chuyển
     stability: Literal["experimental", "stable", "deprecated"] = "stable"
@@ -199,8 +216,13 @@ class ApiSpec(BaseModel):
             for n in self.date_range:
                 if n not in self.params or self.params[n].type not in ("date", "datetime"):
                     raise ValueError(f"date_range: '{n}' must be a date or datetime param")
-        if self.pagination and self.pagination.key not in self.response:
-            raise ValueError(f"pagination.key '{self.pagination.key}' must be a response column")
+        if self.pagination:
+            keys = self.pagination.keys
+            if not keys or len(set(keys)) != len(keys) or len(keys) > MAX_KEYSET_COLUMNS:
+                raise ValueError(f"pagination.key: 1 to {MAX_KEYSET_COLUMNS} distinct columns")
+            for k in keys:
+                if k not in self.response:
+                    raise ValueError(f"pagination.key '{k}' must be a response column")
 
         if not _SELECT_RE.match(self.sql):
             raise ValueError("sql must be a single SELECT or WITH ... SELECT statement")
@@ -212,8 +234,9 @@ class ApiSpec(BaseModel):
         allowed = set(self.params) | ({KEYSET_PARAM} if self.pagination else set())
         if unknown := used - allowed:
             raise ValueError(f"sql uses undeclared params: {sorted(unknown)}")
-        if self.pagination and KEYSET_PARAM not in used:
-            raise ValueError(f"paginated APIs must filter on :{KEYSET_PARAM}, e.g. AND call_id > :{KEYSET_PARAM}")
+        if self.pagination and KEYSET_PARAM in used and len(self.pagination.keys) != 1:
+            raise ValueError(f"sql that filters on :{KEYSET_PARAM} pages on exactly one key column; "
+                             f"remove :{KEYSET_PARAM} to page on several columns")
         if SNAPSHOT_PLACEHOLDER in self.sql and self.params.get("snapshot_id", ParamSpec(type="str")).type != "int":
             raise ValueError("sql with {snapshot_clause} requires an int param snapshot_id")
         return self
@@ -229,7 +252,8 @@ class LoadedApi:
     query_model: type[BaseModel]
     row_model: type[BaseModel]
     page_model: type[BaseModel]
-    key_adapter: Optional[TypeAdapter]
+    key_adapters: list[TypeAdapter]   # theo pagination.keys; rỗng = không phân trang
+    wrap_keyset: bool                 # True: framework bọc SQL để phân trang (SQL không có :_after)
 
 
 def build_api(spec: ApiSpec) -> LoadedApi:
@@ -244,7 +268,8 @@ def build_api(spec: ApiSpec) -> LoadedApi:
     qfields["limit"] = (int, Field(spec.default_limit, ge=1, le=spec.max_limit,
                                    description=f"Maximum rows per page, up to {spec.max_limit}"))
     if spec.pagination:
-        qfields["cursor"] = (Optional[str], Field(None, description="next_cursor from the previous page"))
+        qfields["cursor"] = (Optional[str], Field(None, description="next_cursor from the previous page; omit for "
+                                                                    "the first page"))
     query_model = create_model(f"{base}Query", __config__=ConfigDict(extra="forbid"), **qfields)
 
     row_model = create_model(f"{base}Row", **{c: (TYPES[t], ...) for c, t in spec.response.items()})
@@ -254,8 +279,29 @@ def build_api(spec: ApiSpec) -> LoadedApi:
         has_more=(bool, ...),
         next_cursor=(Optional[str], None),
     )
-    key_adapter = TypeAdapter(TYPES[spec.response[spec.pagination.key]]) if spec.pagination else None
-    return LoadedApi(spec, query_model, row_model, page_model, key_adapter)
+    keys = spec.pagination.keys if spec.pagination else []
+    adapters = [TypeAdapter(TYPES[spec.response[k]]) for k in keys]
+    wrap = bool(keys) and KEYSET_PARAM not in compile_sql(spec.sql, prepared=True)[1]
+    return LoadedApi(spec, query_model, row_model, page_model, adapters, wrap)
+
+
+def _quote_ident(name: str) -> str:
+    return "`" + name.replace("`", "``") + "`"
+
+
+def keyset_sql(inner: str, keys: list[str], after: bool) -> str:
+    """Bọc SQL của API để phân trang theo tổ hợp cột khóa (k1, k2, …) tăng dần. Trang sau: (k1, k2) > (:_k0, :_k1)
+    viết dạng mở rộng k1 > a OR (k1 = a AND k2 > b) (không dựa vào so sánh bộ giá trị của StarRocks). LIMIT do
+    execute nối sau. Cột khóa phải không NULL: NULL không lớn hơn giá trị nào nên sẽ không sang được trang sau."""
+    cols = [_quote_ident(k) for k in keys]
+    where = ""
+    if after:
+        terms = []
+        for i, c in enumerate(cols):
+            eq = [f"{cols[j]} = :{KEYSET_WRAP_PARAM}{j}" for j in range(i)]
+            terms.append("(" + " AND ".join(eq + [f"{c} > :{KEYSET_WRAP_PARAM}{i}"]) + ")")
+        where = "\nWHERE " + " OR ".join(terms)
+    return f"SELECT * FROM (\n{inner}\n) _page{where}\nORDER BY {', '.join(cols)}"
 
 
 class ApiDefinitionError(Exception):
@@ -312,10 +358,11 @@ class ApiError(Exception):
 
 ERROR_RESPONSES = {
     400: {"model": ErrorResponse, "description": "Invalid parameters: wrong type, limit exceeded, or date range too wide"},
-    422: {"model": ErrorResponse, "description": "Query exceeded the API memory limit; narrow the filters"},
+    422: {"model": ErrorResponse, "description": "Query stopped by a StarRocks resource limit (CPU time, rows "
+                                                 "scanned or memory); narrow the filters"},
     500: {"model": ErrorResponse, "description": "Query failure or schema drift"},
-    503: {"model": ErrorResponse, "description": "API at its concurrency limit, no StarRocks connections available, "
-                                                 "or StarRocks unavailable; see Retry-After"},
+    503: {"model": ErrorResponse, "description": "No StarRocks connections available, StarRocks at its query limit, "
+                                                 "or StarRocks unavailable; retry later"},
     504: {"model": ErrorResponse, "description": "Query timed out; narrow the filters"},
 }
 
@@ -325,6 +372,8 @@ _TIMEOUT_RE = re.compile(r"time ?out|time limit|timed out", re.I)
 # Hàng đợi của resource group đầy (concurrency_limit): không phải lỗi của request -> 503 thử lại
 _RG_BUSY_RE = re.compile(r"concurrency limit", re.I)
 # Bị StarRocks giết vì vượt trần: query_mem_limit của API, hoặc big_query_* / mem_limit của resource group
+# "Mem usage has exceed the limit of the resource group" (mem_limit cả nhóm), khác "big query limit" (một câu)
+_GROUP_MEM_RE = re.compile(r"exceed the limit of the resource group", re.I)
 _RESOURCE_RE = re.compile(r"exceed(?:ed)? .*limit|memory of .*exceed|big query", re.I)
 # Lỗi mất kết nối thật (CR_*). Không dựa vào lớp InterfaceError: với prepared statement, lỗi phân tích SQL của
 # StarRocks (vd "Column ... cannot be resolved") cũng tới dưới dạng InterfaceError, errno -1.
@@ -340,10 +389,12 @@ def _is_unavailable(e: mysql.connector.Error) -> bool:
             or bool(_CONN_MSG_RE.search(str(e))))
 
 
-# Danh tính chạy truy vấn không đủ quyền đọc bảng/view (role của API thiếu quyền, người viết không có quyền...)
+# Danh tính chạy truy vấn không đủ quyền đọc bảng/view (người gọi chưa / không còn được cấp SELECT...)
 _DENIED_RE = re.compile(r"Access denied|privilege", re.I)
+# EXECUTE AS bị từ chối: thiếu IMPERSONATE trên người đó, hoặc người đó chưa có user native trên StarRocks
+_IMPERSONATE_RE = re.compile(r"IMPERSONATE|cannot find user", re.I)
 
-# Bật ở profile dap: user dịch vụ (dap_runner) không có quyền đọc trực tiếp; mỗi truy vấn của API chạy bằng role
+# Bật ở profile dapi: user dịch vụ (dapi_runner) không có quyền đọc trực tiếp; mỗi truy vấn của API chạy bằng role
 # riêng của API đó (dap_api_<tên>), quyền của role do control plane chốt lúc đăng: đúng các bảng/view có trong SQL.
 API_ROLES = os.getenv("STARROCKS_API_ROLES", "false").lower() in ("1", "true", "yes")
 
@@ -358,15 +409,26 @@ def map_db_error(e: mysql.connector.Error) -> ApiError:
         return ApiError(504, "QUERY_TIMEOUT", "Query timed out", "Narrow the date range or add filters")
     if _RG_BUSY_RE.search(str(e)):
         return ApiError(503, "DB_BUSY", "StarRocks is at its query limit", "Retry later")
+    if _GROUP_MEM_RE.search(str(e)):   # trần RAM chung của hệ thống: câu khác xong thì thử lại được
+        log.warning("Truy vấn bị StarRocks giết vì resource group chạm trần RAM chung: %s", e)
+        return ApiError(422, "QUERY_RESOURCE_LIMIT", "Queries together reached the memory limit of their resource group",
+                        "Retry later, or narrow the filters")
     if _RESOURCE_RE.search(str(e)):
         log.warning("Truy vấn bị StarRocks giết vì vượt trần tài nguyên: %s", e)
-        return ApiError(422, "QUERY_RESOURCE_LIMIT", "Query exceeded the API resource limit",
-                        "Narrow the date range or add filters")
+        return ApiError(422, "QUERY_RESOURCE_LIMIT",
+                        "Query exceeded the per-query CPU, rows scanned or memory limit",
+                        "Narrow the date range or add filters; an identical retry will fail again")
     if _is_unavailable(e):
         return ApiError(503, "DB_UNAVAILABLE", "StarRocks unavailable")
+    if _IMPERSONATE_RE.search(str(e)):
+        # dapi_runner chưa được impersonate người này / chưa có user native: quyền chưa được cấp xong trên StarRocks
+        log.error("Không EXECUTE AS được người gọi: %s", e)
+        return ApiError(403, "ACCESS_NOT_PROVISIONED", "Your data access is not set up on the database yet",
+                        "Ask the Data API administrator to re-sync your access")
     if _DENIED_RE.search(str(e)):
         log.error("Không đủ quyền đọc: %s", e)
-        return ApiError(500, "ACCESS_DENIED", "The query identity lacks read access to the data")
+        return ApiError(403, "ACCESS_DENIED", "You lack read access to the data behind this API",
+                        "Your SELECT permission on the API's tables was revoked or not granted yet")
     log.error("Lỗi truy vấn: %s", e)
     return ApiError(500, "QUERY_FAILED", "Query failed")
 
@@ -418,47 +480,130 @@ class _Runner:
         return [(d[0], d[1]) for d in description]
 
 
+# pre_ping của QueuePool cần dialect để biết cách ping và lỗi nào là mất kết nối; không dùng Engine/ORM của SQLAlchemy
+_MYSQL_DIALECT = MySQLDialect_mysqlconnector(dbapi=mysql.connector)
+_pools: list["StarRocks"] = []
+_pools_lock = threading.Lock()
+
+
 class StarRocks(_Runner):
-    """Pool kết nối của user dịch vụ (Data API). Với API_ROLES: SET ROLE <role của API> trước mỗi truy vấn,
-    truy vấn không thuộc API nào (role=None) chạy với SET ROLE NONE (không đọc được bảng nào)."""
+    """Pool kết nối của MỘT danh tính StarRocks: user chung của Data API, hoặc (impersonate) dapi_runner đã
+    EXECUTE AS một người dùng. EXECUTE AS chỉ có dạng WITH NO REVERT: kết nối không quay lại dapi_runner được, nên
+    mỗi người gọi một pool riêng, kết nối mở ra là đổi danh tính ngay một lần rồi dùng lại cho mọi request của người đó.
+
+    Chỉ dùng QueuePool của SQLAlchemy (driver vẫn là mysql-connector, không Engine, không ORM):
+      - tối đa `size` kết nối, mở khi cần (không mở sẵn); đủ người mượn thì chờ tối đa POOL_ACQUIRE_TIMEOUT_SEC rồi
+        503 BUSY
+      - LIFO: luôn cho mượn kết nối vừa trả, kết nối thừa nằm yên
+      - pre_ping trước mỗi lần mượn: kết nối đã bị StarRocks hay mạng cắt thì thay bằng kết nối mới, request không
+        thấy lỗi; lỗi mất kết nối giữa câu thì kết nối đó bị bỏ, không trả lại pool
+      - recycle: kết nối quá POOL_RECYCLE_SEC tuổi được thay ở lần mượn kế tiếp
+      - SQLAlchemy không có idle timeout (pool không chạy luồng nền): sweep_idle_pools() đóng cả pool không ai mượn
+        trong POOL_IDLE_SEC; lần mượn sau mở lại từ đầu.
+    Với API_ROLES: SET ROLE <role của API> trước mỗi truy vấn, truy vấn không thuộc API nào (role=None) chạy với
+    SET ROLE NONE (không đọc được bảng nào)."""
 
     def __init__(self, user: Optional[str] = None, password: Optional[str] = None, pool_name: str = "starrocks",
-                 size: int = POOL_SIZE) -> None:
-        self._pool: pooling.MySQLConnectionPool | None = None
-        self._lock = threading.Lock()
-        self._size, self._name = size, pool_name
+                 size: int = POOL_SIZE, impersonate: Optional[str] = None) -> None:
+        self.name, self._size, self._as = pool_name, size, impersonate
         self._login = {"user": user, "password": password} if user else {}
-        self._slots = threading.BoundedSemaphore(size)
+        self._pool: Optional[QueuePool] = None
+        self._lock = threading.Lock()
+        self._busy = 0                          # đang mượn hoặc đang chờ mượn: pool này không được đóng
+        self._last_used = time.monotonic()
+        with _pools_lock:
+            _pools.append(self)
 
-    def _get_pool(self) -> pooling.MySQLConnectionPool:
-        if self._pool is None:
+    def _connect(self):
+        conn = mysql.connector.connect(autocommit=True, connection_timeout=5, **{**STARROCKS, **self._login})
+        if self._as:
+            try:
+                execute_as(conn, self._as)
+            except Exception:
+                conn.close()
+                raise
+        return conn
+
+    def _new_pool(self) -> QueuePool:
+        return QueuePool(self._connect, pool_size=self._size, max_overflow=0, timeout=POOL_ACQUIRE_TIMEOUT_SEC,
+                         recycle=POOL_RECYCLE_SEC, pre_ping=True, use_lifo=True,
+                         reset_on_return=None,  # autocommit: không có giao dịch, không cần ROLLBACK mỗi lần trả
+                         dialect=_MYSQL_DIALECT)
+
+    @contextmanager
+    def connection(self):
+        """Mượn một kết nối mysql-connector (autocommit) rồi trả lại pool. Hết chỗ: ApiError 503 BUSY. Lỗi của
+        driver đi thẳng ra ngoài (nơi gọi tự map); lỗi mất kết nối thì kết nối đó bị bỏ khỏi pool."""
+        with self._lock:
+            if self._pool is None:
+                self._pool = self._new_pool()
+            pool = self._pool
+            self._busy += 1
+            self._last_used = time.monotonic()
+        try:
+            try:
+                fairy = pool.connect()
+            except sa_exc.TimeoutError:
+                raise ApiError(503, "BUSY", "No StarRocks connections available", "Retry later") from None
+            try:
+                yield fairy.driver_connection
+            except mysql.connector.Error as e:
+                if _is_unavailable(e):
+                    fairy.invalidate()
+                raise
+            finally:
+                fairy.close()
+        finally:
             with self._lock:
-                if self._pool is None:
-                    self._pool = pooling.MySQLConnectionPool(
-                        pool_name=self._name, pool_size=self._size, pool_reset_session=False,
-                        autocommit=True, connection_timeout=5, **{**STARROCKS, **self._login},
-                    )
-        return self._pool
+                self._busy -= 1
+                self._last_used = time.monotonic()
 
     def execute_raw(self, sql: str, args: tuple, query_timeout_sec: int, resources: Optional[ResourceSpec] = None,
                     role: Optional[str] = None, prepared: Optional[bool] = None) -> tuple[list[tuple], list[tuple]]:
-        if not self._slots.acquire(timeout=5):
-            raise ApiError(503, "BUSY", "No StarRocks connections available", "Retry later")
         role_stmt = (f"SET ROLE {role}" if role else "SET ROLE NONE") if API_ROLES else None
         try:
-            conn = self._get_pool().get_connection()
-            try:
-                conn.ping(reconnect=True, attempts=1, delay=0)
+            with self.connection() as conn:
                 return run_on(conn, sql, args, query_timeout_sec, resources, role_stmt,
                               USE_PREPARED if prepared is None else prepared)
-            finally:
-                conn.close()
         except ApiError:
             raise
         except mysql.connector.Error as e:
             raise map_db_error(e) from e
-        finally:
-            self._slots.release()
+
+    def close_if_idle(self, idle_sec: float, now: float) -> Optional[int]:
+        """Đóng pool nếu không ai mượn trong idle_sec. Trả số kết nối đã đóng, None nếu giữ nguyên."""
+        with self._lock:
+            if self._pool is None or self._busy or now - self._last_used < idle_sec:
+                return None
+            pool, self._pool = self._pool, None
+        n = pool.checkedin()
+        pool.dispose()
+        return n
+
+    def status(self, now: float) -> dict:
+        with self._lock:
+            pool, busy, last = self._pool, self._busy, self._last_used
+        return {"name": self.name, "max": self._size, "open": pool.checkedin() + pool.checkedout() if pool else 0,
+                "in_use": busy, "idle_sec": round(now - last)}
+
+
+def sweep_idle_pools(idle_sec: float = POOL_IDLE_SEC) -> None:
+    """Đóng mọi pool không ai mượn trong idle_sec (hệ thống thôi gọi, bị tạm khóa, bị xóa…). Chạy trong threadpool:
+    đóng kết nối là I/O chặn."""
+    now = time.monotonic()
+    with _pools_lock:
+        pools = list(_pools)
+    for p in pools:
+        n = p.close_if_idle(idle_sec, now)
+        if n is not None:
+            log.info("Đóng pool %s: không được dùng %d giây, đóng %d kết nối", p.name, idle_sec, n)
+
+
+def pool_status() -> list[dict]:
+    now = time.monotonic()
+    with _pools_lock:
+        pools = list(_pools)
+    return [p.status(now) for p in pools]
 
 
 class DirectStarRocks(_Runner):
@@ -487,46 +632,46 @@ class DirectStarRocks(_Runner):
 
 db = StarRocks()
 
-# --------------------------------------------------------------------------- mỗi hệ thống gọi = một user StarRocks
-# Bật (STARROCKS_SYSTEM_USERS): request của hệ thống X chạy bằng user dap_sys_<x>, quyền = các bảng của những API đã
-# cấp cho X (control plane cấp/thu; production: policy Ranger theo tên user). StarRocks/Ranger thấy đúng hệ thống
-# nào đọc gì; resource group phân loại được theo hệ thống. Mật khẩu suy ra bằng HMAC từ DAP_SYSTEM_DB_KEY (chung giữa
-# control plane và Data API) nên không phải lưu hay phân phối mật khẩu.
-SYSTEM_USERS = os.getenv("STARROCKS_SYSTEM_USERS", "false").lower() in ("1", "true", "yes")
-SYSTEM_DB_KEY = os.getenv("DAP_SYSTEM_DB_KEY", "")
-SYSTEM_POOL_SIZE = int(os.getenv("STARROCKS_SYSTEM_POOL_SIZE", "4"))
-_system_dbs: dict[str, StarRocks] = {}
-_system_lock = threading.Lock()
+# --------------------------------------------------------------------------- chạy bằng danh tính người gọi
+# Bật (STARROCKS_IMPERSONATE): request của người dùng X chạy bằng dapi_runner (tài khoản duy nhất của Data API, chỉ có
+# quyền IMPERSONATE trên những người đã được duyệt) + EXECUTE AS 'X'. StarRocks/Ranger kiểm quyền SELECT của chính X
+# (policy do admin cấp lúc duyệt phiếu), audit của StarRocks/Ranger ghi đúng X. Không có mật khẩu nào của X.
+IMPERSONATE = os.getenv("STARROCKS_IMPERSONATE", "false").lower() in ("1", "true", "yes")
+USER_POOL_SIZE = int(os.getenv("STARROCKS_USER_POOL_SIZE", "4"))
+# Tên user ghép thẳng vào câu EXECUTE AS: chỉ nhận đúng dạng uid LDAP
+USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_user_dbs: dict[str, StarRocks] = {}
+_user_lock = threading.Lock()
 
 
-def system_user(code: str) -> str:
-    return "dap_sys_" + re.sub(r"[^a-z0-9_]", "_", code.lower())
+def execute_as(conn, username: str) -> None:
+    """Đổi danh tính kết nối sang `username` (không quay lại được)."""
+    if not USERNAME_RE.match(username or ""):
+        raise ApiError(403, "INVALID_CALLER", "Caller identity is not a valid StarRocks user name")
+    cur = conn.cursor()
+    try:
+        cur.execute(f"EXECUTE AS '{username}'@'%' WITH NO REVERT")
+    finally:
+        cur.close()
 
 
-def system_password(code: str) -> str:
-    if not SYSTEM_DB_KEY:
-        raise RuntimeError("DAP_SYSTEM_DB_KEY is not set")
-    mac = hmac.new(SYSTEM_DB_KEY.encode(), f"starrocks-user:{code}".encode(), hashlib.sha256).digest()
-    return base64.urlsafe_b64encode(mac).decode().rstrip("=")
-
-
-def db_for_system(code: str) -> StarRocks:
-    if code not in _system_dbs:
-        with _system_lock:
-            if code not in _system_dbs:
-                _system_dbs[code] = StarRocks(system_user(code), system_password(code),
-                                              pool_name=f"sys:{code}"[:60], size=SYSTEM_POOL_SIZE)
-    return _system_dbs[code]
+def db_as(username: str) -> StarRocks:
+    if username not in _user_dbs:
+        with _user_lock:
+            if username not in _user_dbs:
+                _user_dbs[username] = StarRocks(pool_name=f"as:{username}"[:60], size=USER_POOL_SIZE,
+                                                impersonate=username)
+    return _user_dbs[username]
 
 
 def runner_for(request: Request) -> _Runner:
-    """Kết nối chạy request: user StarRocks của hệ thống gọi (guard đã xác định) hoặc user chung của Data API."""
-    if not SYSTEM_USERS:
+    """Kết nối chạy request: dapi_runner EXECUTE AS người gọi (guard đã xác định) hoặc user chung của Data API."""
+    if not IMPERSONATE:
         return db
-    code = (request.scope.get("state") or {}).get("dap_system")
-    if not code:
-        raise ApiError(403, "NO_SYSTEM", "Calling system could not be identified", "Call through the authenticated gateway")
-    return db_for_system(code)
+    username = (request.scope.get("state") or {}).get("dapi_user")
+    if not username:
+        raise ApiError(403, "NO_CALLER", "Caller could not be identified", "Call through the authenticated gateway")
+    return db_as(username)
 
 # --------------------------------------------------------------------------- cache
 
@@ -558,14 +703,30 @@ cache = Cache(REDIS_URL)
 # --------------------------------------------------------------------------- thực thi
 
 
-def _encode_cursor(value: Any) -> str:
-    return base64.urlsafe_b64encode(json.dumps({"k": value}, default=str).encode()).decode().rstrip("=")
+def _cursor_value(v: Any) -> Any:
+    return v.isoformat() if isinstance(v, (dt.date, dt.datetime, dt.time)) else str(v)
 
 
-def _decode_cursor(api: LoadedApi, cursor: str) -> Any:
+def _encode_cursor(api: LoadedApi, row: dict[str, Any]) -> str:
+    """Cursor = giá trị khóa của dòng cuối trang. Kiểu ':_after' giữ dạng cũ {"k": giá trị} để cursor bên gọi đang
+    giữ vẫn dùng được; kiểu bọc SQL: {"k": [giá trị theo từng cột khóa]}."""
+    keys = api.spec.pagination.keys
+    values = [row[k] for k in keys]
+    if any(v is None for v in values):
+        raise ApiError(500, "PAGINATION_KEY_NULL",
+                       f"Pagination key {', '.join(keys)} is NULL on the last row of the page",
+                       "The API owner must page on columns that are never NULL")
+    payload = {"k": values if api.wrap_keyset else values[0]}
+    return base64.urlsafe_b64encode(json.dumps(payload, default=_cursor_value).encode()).decode().rstrip("=")
+
+
+def _decode_cursor(api: LoadedApi, cursor: str) -> list[Any]:
     try:
         raw = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))["k"]
-        return api.key_adapter.validate_python(raw)
+        raw = raw if api.wrap_keyset else [raw]
+        if not isinstance(raw, list) or len(raw) != len(api.key_adapters):
+            raise ValueError("wrong number of key values")
+        return [a.validate_python(v) for a, v in zip(api.key_adapters, raw)]
     except Exception:
         raise ApiError(400, "INVALID_CURSOR", "Invalid cursor", "Pass next_cursor from the previous page") from None
 
@@ -602,39 +763,52 @@ async def execute(api: LoadedApi, q: BaseModel, request: Request, sr: Optional[_
 
     cache_key = None
     payload_json: str | None = None
+    row_count = 0
     if spec.cache_ttl_sec:
         # SQL nằm trong khóa: đăng bản mới / quay về bản cũ thì không trả kết quả của bản trước đó trong cache
-        digest = hashlib.sha256(json.dumps({**values, "limit": limit, "cursor": cursor, "sql": spec.sql},
+        # Người gọi nằm trong khóa: StarRocks/Ranger kiểm quyền (có thể lọc dòng, che cột) theo từng người
+        who = (request.scope.get("state") or {}).get("dapi_user") or ""
+        digest = hashlib.sha256(json.dumps({**values, "limit": limit, "cursor": cursor, "sql": spec.sql, "who": who,
+                                            "pagination": spec.pagination.keys if spec.pagination else None},
                                            sort_keys=True, default=str).encode()).hexdigest()
-        cache_key = f"dapi:{spec.name}:{digest}"
+        cache_key = f"dapi:v3:{spec.name}:{digest}"   # giá trị: "<số dòng>\n<JSON của trang>"
         if (hit := await cache.get(cache_key)) is not None:
-            payload_json = hit.decode()
+            count, _, payload_json = hit.decode().partition("\n")
+            row_count = int(count)
 
     cache_status = "HIT" if payload_json else ("MISS" if cache_key else "BYPASS")
+    db_ms: float | None = None
     if payload_json is None:
         bind = bind_values(spec, values)
-        if spec.pagination:
-            bind[KEYSET_PARAM] = _decode_cursor(api, cursor) if cursor else spec.pagination.initial
+        after = _decode_cursor(api, cursor) if (spec.pagination and cursor) else None
 
         snapshot_clause = ""
         if values.get("snapshot_id") is not None:  # đã ép int bởi Pydantic
             snapshot_clause = f"FOR VERSION AS OF {int(values['snapshot_id'])}"
-        raw_sql = spec.sql.replace(SNAPSHOT_PLACEHOLDER, snapshot_clause).rstrip() + f"\nLIMIT {int(limit) + 1}"
-        sql, order = compile_sql(raw_sql, USE_PREPARED)
+        inner = spec.sql.replace(SNAPSHOT_PLACEHOLDER, snapshot_clause).rstrip()
+        if api.wrap_keyset:
+            inner = keyset_sql(inner, spec.pagination.keys, after is not None)
+            bind.update({f"{KEYSET_WRAP_PARAM}{i}": v for i, v in enumerate(after or [])})
+        elif spec.pagination:
+            bind[KEYSET_PARAM] = after[0] if after else spec.pagination.initial
+        sql, order = compile_sql(inner + f"\nLIMIT {int(limit) + 1}", USE_PREPARED)
         args = tuple(bind[n] for n in order)
 
         sr_timeout = max(1, spec.timeout_sec - TIMEOUT_MARGIN_SEC)
+        t0 = time.perf_counter()
         try:
-            rows = await asyncio.wait_for(run_in_threadpool(runner.query, sql, args, sr_timeout, spec.resources,
+            rows = await asyncio.wait_for(run_in_threadpool(runner.query, sql, args, sr_timeout, None,
                                                             api_role(spec.name)),
                                           timeout=spec.timeout_sec)
         except asyncio.TimeoutError:
             raise ApiError(504, "QUERY_TIMEOUT", f"Query exceeded {spec.timeout_sec}s",
                            "Narrow the date range or add filters") from None
+        db_ms = (time.perf_counter() - t0) * 1000
 
         has_more = len(rows) > limit
         rows = rows[:limit]
-        next_cursor = _encode_cursor(rows[-1][spec.pagination.key]) if (spec.pagination and has_more) else None
+        row_count = len(rows)
+        next_cursor = _encode_cursor(api, rows[-1]) if (spec.pagination and has_more) else None
         try:
             page = api.page_model(items=[api.row_model.model_validate(r) for r in rows],
                                   has_more=has_more, next_cursor=next_cursor)
@@ -643,9 +817,12 @@ async def execute(api: LoadedApi, q: BaseModel, request: Request, sr: Optional[_
             raise ApiError(500, "SCHEMA_DRIFT", "Query result does not match the declared response schema") from None
         payload_json = page.model_dump_json()
         if cache_key:
-            await cache.set(cache_key, payload_json, spec.cache_ttl_sec)
+            await cache.set(cache_key, f"{row_count}\n{payload_json}", spec.cache_ttl_sec)
 
-    headers = {"X-Cache": cache_status}
+    # Số liệu của riêng lần gọi này (học từ header usage của Graph API): số dòng trả về, thời gian chạy SQL trên
+    # StarRocks (gồm cả chờ kết nối). Hạn mức đã dùng của người gọi do guard thêm (X-DAPI-Usage).
+    headers = {"X-Cache": cache_status, "X-Row-Count": str(row_count),
+               "Server-Timing": f"db;dur={db_ms:.1f}" if db_ms is not None else 'cache;desc="hit"'}
     if _wants_csv(request):
         payload = json.loads(payload_json)
         buf = io.StringIO()
@@ -706,13 +883,19 @@ def probe_sql(api: LoadedApi, sr: Optional[_Runner] = None) -> None:
     Lỗi định nghĩa -> ApiDefinitionError; StarRocks không sẵn sàng -> ApiError (để lần quét sau thử lại)."""
     spec = api.spec
     bind = bind_values(spec, {n: _PROBE_SAMPLE[p.type] for n, p in spec.params.items()})
-    if spec.pagination:
-        bind[KEYSET_PARAM] = spec.pagination.initial
     inner = spec.sql.replace(SNAPSHOT_PLACEHOLDER, "")
-    sql, order = compile_sql(f"SELECT * FROM (\n{inner}\n) _probe LIMIT 0", USE_PREPARED)
+    if api.wrap_keyset:   # chạy thử đúng câu trang sau (bọc + lọc theo khóa + ORDER BY): bắt cột khóa không so sánh được
+        outer = keyset_sql(inner, spec.pagination.keys, after=True)
+        bind.update({f"{KEYSET_WRAP_PARAM}{i}": _PROBE_SAMPLE[spec.response[k]]
+                     for i, k in enumerate(spec.pagination.keys)})
+    else:
+        outer = f"SELECT * FROM (\n{inner}\n) _probe"
+        if spec.pagination:
+            bind[KEYSET_PARAM] = spec.pagination.initial
+    sql, order = compile_sql(f"{outer}\nLIMIT 0", USE_PREPARED)
     # Kiểm quyền bằng EXPLAIN (không thực thi). LIMIT 0 không đủ: với Ranger, StarRocks 3.5 chỉ kiểm quyền trên các
     # cột còn được quét sau tối ưu, mà LIMIT 0 / WHERE 1=0 làm plan không quét cột nào -> không kiểm gì, trả rỗng.
-    esql, eorder = compile_sql(f"EXPLAIN SELECT * FROM (\n{inner}\n) _probe", False)
+    esql, eorder = compile_sql(f"EXPLAIN {outer}", False)
     try:
         (sr or db).run(esql, tuple(bind[n] for n in eorder), 30, None, api_role(spec.name), prepared=False)
         cols, _ = (sr or db).run(sql, tuple(bind[n] for n in order), 30, None, api_role(spec.name))
@@ -737,8 +920,8 @@ class ApiRegistry:
         self.last_error: Optional[str] = None
         self.rejected_fingerprint = ""
         self.rejected_at = 0.0
-        # path -> (tên API, timeout, số request song song tối đa của API hoặc 0): lớp guard (AUTH_MODE=jwt) dùng
-        self.by_path: dict[str, tuple[str, int, int]] = {}
+        # path -> (tên API, timeout): lớp guard (AUTH_MODE=jwt) dùng
+        self.by_path: dict[str, tuple[str, int]] = {}
 
     def install(self, app: FastAPI, files: dict[str, str], apis: list[LoadedApi]) -> None:
         router = APIRouter()
@@ -761,7 +944,6 @@ class ApiRegistry:
                     "x-max-date-range-days": s.max_date_range_days,
                     "x-stability": s.stability,
                     **({"x-sunset": s.sunset.isoformat()} if s.sunset else {}),
-                    **({"x-resources": s.resources.model_dump(exclude_none=True)} if s.resources else {}),
                 },
                 deprecated=s.stability == "deprecated",
             )
@@ -771,9 +953,7 @@ class ApiRegistry:
         before = {a.spec.name for a in self.apis}
         after = {a.spec.name for a in apis}
         self.routes, self.apis, self.files = router.routes, apis, files
-        self.by_path = {a.spec.path: (a.spec.name, a.spec.timeout_sec,
-                                      (a.spec.resources.max_concurrency or 0) if a.spec.resources else 0)
-                        for a in apis}
+        self.by_path = {a.spec.path: (a.spec.name, a.spec.timeout_sec) for a in apis}
         self.fingerprint, self.loaded_at, self.last_error = fingerprint(files), dt.datetime.now(dt.timezone.utc), None
         log.info("Bộ API %s: %d endpoint (thêm %s, bỏ %s)", self.fingerprint, len(apis),
                  sorted(after - before) or "-", sorted(before - after) or "-")
@@ -810,6 +990,15 @@ API_REJECT_RETRY_SEC = float(os.getenv("API_REJECT_RETRY_SEC", "30"))
 registry = ApiRegistry()
 
 
+async def _sweep_pools_forever() -> None:
+    while True:
+        await asyncio.sleep(POOL_SWEEP_INTERVAL_SEC)
+        try:
+            await run_in_threadpool(sweep_idle_pools)
+        except Exception:  # không để vòng dọn chết vì lỗi bất ngờ
+            log.exception("Lỗi khi dọn pool StarRocks")
+
+
 async def _watch_api_dir(app: FastAPI) -> None:
     while True:
         await asyncio.sleep(API_RELOAD_INTERVAL_SEC)
@@ -821,9 +1010,11 @@ async def _watch_api_dir(app: FastAPI) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    task = asyncio.create_task(_watch_api_dir(app)) if API_RELOAD_INTERVAL_SEC > 0 else None
+    tasks = [asyncio.create_task(_sweep_pools_forever())]
+    if API_RELOAD_INTERVAL_SEC > 0:
+        tasks.append(asyncio.create_task(_watch_api_dir(app)))
     yield
-    if task:
+    for task in tasks:
         task.cancel()
 
 
@@ -837,8 +1028,8 @@ app = FastAPI(
 )
 
 
-if guard.AUTH_MODE == "jwt":
-    # Sản phẩm (profile dap): mọi API đã đăng cần token Keycloak + chính sách của hệ thống gọi, xem app/guard.py
+if guard.ENABLED:
+    # Sản phẩm (profile dapi): mọi API đã đăng cần token client_credentials + quyền đã duyệt của người gọi (guard.py)
     app.add_middleware(guard.GuardMiddleware, resolve=lambda path: registry.by_path.get(path))
 
 
@@ -880,6 +1071,7 @@ async def api_status() -> dict:
         "apis": {a.spec.name: a.spec.path for a in registry.apis},
         "last_error": registry.last_error,
         "reload_interval_sec": API_RELOAD_INTERVAL_SEC,
+        "starrocks_pools": pool_status(),     # pool của worker này: số kết nối đang mở / đang mượn, rảnh bao lâu
     }
 
 
@@ -894,6 +1086,22 @@ async def ready() -> dict:
     return {"status": "ready"}
 
 
+RESPONSE_HEADERS = {
+    "X-Row-Count": "Rows in this response",
+    "Server-Timing": 'db;dur=<ms>: time the query took on the database; cache;desc="hit" when served from cache. '
+                     "total;dur=<ms>: time spent by the Data API",
+    "X-Cache": "HIT, MISS, or BYPASS when the API is not cached",
+    "X-DAPI-Usage": 'JSON with what you have used: {"api": {"rpm", "rpm_remaining", "calls_today"}, '
+                    '"user": {"calls_today"}, "resets_at"}. "api" is your approved rate on this API, "user" counts '
+                    "your calls to all APIs today. Slow down before rpm_remaining reaches 0.",
+    "RateLimit-Limit": "Requests per minute approved for you on this API",
+    "RateLimit-Remaining": "Requests left in the current window",
+    "X-Request-ID": "Identifier of this request; quote it when reporting a problem",
+}
+GUARD_HEADERS = {"X-DAPI-Usage", "RateLimit-Limit", "RateLimit-Remaining", "X-Request-ID"}
+PUBLIC_API_URL = os.getenv("DAPI_PUBLIC_API_URL", "https://netserve:9443").rstrip("/")
+
+
 def _openapi() -> dict:
     """Lỗi validate trả 400 (không phải 422) nên bỏ 422 mặc định khỏi spec."""
     if app.openapi_schema:
@@ -905,15 +1113,24 @@ def _openapi() -> dict:
     comps = schema.get("components", {}).get("schemas", {})
     comps.pop("HTTPValidationError", None)
     comps.pop("ValidationError", None)
-    if guard.AUTH_MODE == "jwt":
-        schema.setdefault("components", {})["securitySchemes"] = {"oauth2": {
-            "type": "oauth2", "description": "OAuth2 client_credentials with the client ID and secret issued by the administrator",
-            "flows": {"clientCredentials": {"tokenUrl": guard.TOKEN_URL or "/oauth/token", "scopes": {}}}}}
-        schema["security"] = [{"oauth2": []}]
+    resp_headers = {k: {"description": d, "schema": {"type": "string"}} for k, d in RESPONSE_HEADERS.items()
+                    if guard.ENABLED or k not in GUARD_HEADERS}
+    for path_item in schema.get("paths", {}).values():
+        for op in path_item.values():
+            if "200" in op.get("responses", {}):
+                op["responses"]["200"]["headers"] = resp_headers
+    if guard.ENABLED:
+        schema.setdefault("components", {})["securitySchemes"] = {"clientCredentials": {
+            "type": "oauth2",
+            "description": "Create a client in SSA (My API access > Clients) to get a client_id and client_secret, "
+                           "exchange them for an access token, and send it as Authorization: Bearer <token>. "
+                           "Tokens live 5 minutes; request a new one when it expires.",
+            "flows": {"clientCredentials": {"tokenUrl": f"{PUBLIC_API_URL}/oauth/token", "scopes": {}}}}}
+        schema["security"] = [{"clientCredentials": []}]
         comps["ErrorResponse"] = comps.get("ErrorResponse") or ErrorResponse.model_json_schema()
-        extra = {"401": "Missing, invalid or expired token, or revoked credential",
-                 "403": "System suspended, IP not allowed, or API not granted",
-                 "429": "Rate, daily quota or concurrency limit exceeded; see Retry-After"}
+        extra = {"401": "Missing, invalid or expired token, or the client was revoked or expired",
+                 "403": "API not granted to you, IP not approved for this API, or your data access was revoked",
+                 "429": "Approved rate on this API exceeded; see Retry-After"}
         for path_item in schema.get("paths", {}).values():
             for op in path_item.values():
                 for code, desc in extra.items():

@@ -3,29 +3,20 @@
 import asyncio
 import logging
 
-from . import access, apis, audit, db, policy, usage
+from starlette.concurrency import run_in_threadpool
+
+from app import main as core
+
+from . import access, apis, clients, db, policy, usage
 from . import settings as S
-from .kc import KeycloakError, kc
 
-log = logging.getLogger("dap.jobs")
+log = logging.getLogger("dapi.jobs")
 
 
-async def expire_credentials() -> None:
-    """Credential 'expiring' quá hạn -> 'revoked' + tắt client Keycloak. Data API đã tự chặn theo 'exp' trong
-    chính sách đúng thời điểm; job này chỉ dọn trạng thái."""
-    rows = await db.fetch("UPDATE credential SET status = 'revoked', revoked_at = now(), revoked_by = 'system' "
-                          "WHERE status = 'expiring' AND expires_at <= now() RETURNING client_id, kc_id, system_code")
-    for r in rows:
-        await audit.write("system", "system.credential_expired", "system", r["system_code"],
-                          {"client_id": r["client_id"]})
-        await policy.publish_system(r["system_code"])
-    # Bảo đảm mọi credential đã thu hồi đều bị tắt trong Keycloak (lần tắt trước có thể lỗi)
-    for r in await db.fetch("SELECT client_id, kc_id FROM credential WHERE status = 'revoked' "
-                            "AND revoked_at > now() - interval '1 day'"):
-        try:
-            await kc.set_enabled(r["kc_id"], r["client_id"], False)
-        except KeycloakError as e:
-            log.warning("Chưa tắt được %s: %s", r["client_id"], e)
+async def sweep_pools() -> None:
+    """Pool StarRocks trong portal (core.db: danh mục bảng): đóng khi không dùng quá STARROCKS_POOL_IDLE_SEC. Data API
+    chạy vòng dọn riêng trong lifespan của nó."""
+    await run_in_threadpool(core.sweep_idle_pools)
 
 
 async def _loop(name: str, interval: float, fn) -> None:
@@ -40,12 +31,13 @@ async def _loop(name: str, interval: float, fn) -> None:
 
 
 async def _health() -> None:
-    # Đưa quyền user StarRocks của mọi hệ thống về đúng API được cấp (sửa lệch nếu lần cấp/thu trước lỗi)
-    for r in await db.fetch("SELECT code FROM system ORDER BY code"):
+    # Đưa quyền StarRocks (Ranger) của mọi người dùng về đúng các API được duyệt (sửa lệch nếu lần cấp/thu trước lỗi,
+    # hoặc policy bị sửa tay trên Ranger)
+    for r in await db.fetch("SELECT username FROM user_grant UNION SELECT username FROM user_access ORDER BY 1"):
         try:
-            await access.sync_system(r["code"], "system")
+            await access.sync_user(r["username"], "system")
         except Exception:  # noqa: BLE001
-            log.exception("Chưa đồng bộ được quyền StarRocks của hệ thống %s", r["code"])
+            log.exception("Chưa đồng bộ được quyền StarRocks của %s", r["username"])
     res = await apis.health_check()
     bad = [r for r in res if r["health"] == "error"]
     if bad:
@@ -60,7 +52,9 @@ def start() -> list[asyncio.Task]:
     return [
         asyncio.create_task(usage.consume_forever()),
         asyncio.create_task(_loop("reconcile", 60, policy.reconcile)),
-        asyncio.create_task(_loop("expire", 30, expire_credentials)),
+        asyncio.create_task(_loop("clients", 120, clients.ensure_all)),
+        asyncio.create_task(_loop("keycloak-clients", 3600, clients.cleanup_keycloak)),
+        asyncio.create_task(_loop("pools", core.POOL_SWEEP_INTERVAL_SEC, sweep_pools)),
         asyncio.create_task(_loop("health", S.HEALTH_INTERVAL_SEC, _health)),
         asyncio.create_task(_loop("retention", 3600, _retention)),
     ]

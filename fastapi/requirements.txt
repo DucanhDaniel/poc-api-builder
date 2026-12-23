@@ -3,8 +3,10 @@ uvicorn[standard]==0.34.0
 pydantic==2.10.4
 PyYAML==6.0.2
 mysql-connector-python==9.7.0   # >= 9.1: plugin authentication_openid_connect_client (user JWT của StarRocks)
+# Chỉ dùng phần connection pool (QueuePool) cho StarRocks; 2.0.58 là bản có trong danh mục thư viện của DATALAKE
+SQLAlchemy==2.0.58
 redis==5.2.1
-# Data API Platform (profile dap): xác thực JWT, control plane
+# Data API Platform (profile dapi): xác thực JWT, control plane
 PyJWT[crypto]==2.10.1
 httpx==0.28.1
 psycopg[binary,pool]==3.2.13

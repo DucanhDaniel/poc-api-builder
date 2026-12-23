@@ -6,7 +6,7 @@
   bị rút khỏi nhóm LDAP thì mất quyền ở lần kiểm kế tiếp (không phải chờ token hết hạn 2 ngày như Fusio).
 - Request ghi (POST/PUT/PATCH/DELETE) phải kèm header X-CSRF-Token khớp với phiên.
 - Hệ thống tích hợp (SSA) gọi thay mặt người dùng: gửi token của chính người đó ở Authorization: Bearer (aud
-  dap-portal). Không có phiên, không cần CSRF; vai trò vẫn lấy theo nhóm LDAP trong token.
+  dapi-portal). Không có phiên, không cần CSRF; vai trò vẫn lấy theo nhóm LDAP trong token.
 - Phiên giữ access token của người dùng (làm mới bằng refresh token khi sắp hết hạn): control plane dùng token này
   đăng nhập StarRocks bằng đúng danh tính người dùng khi soạn, chạy thử, đăng API.
 """
@@ -29,16 +29,21 @@ from . import db
 from . import settings as S
 from .rt import http, jwks, redis
 
-COOKIE = "dap_session"
+COOKIE = "dapi_session"
 
+# 21/12/2026: người dùng nào đăng nhập SSA cũng xem được danh mục API, gửi phiếu yêu cầu (PYC) và tự tạo client
+# Keycloak để gọi API đã được duyệt. Tạo/sửa API, duyệt phiếu, cấp/thu quyền, số liệu gọi và audit chỉ dành cho admin.
+_ALL = {"admin", "engineer", "user"}
 PERMS: dict[str, set[str]] = {
-    "api.read": {"admin", "engineer"},
-    "api.edit": {"admin", "engineer"},
-    "api.publish": {"admin"},       # rollback, ngừng hỗ trợ, gỡ (đăng bản mới chỉ cần api.edit)
-    "system.read": {"admin", "engineer"},
-    "system.manage": {"admin"},     # tạo, sửa, tạm dừng hệ thống, credential, hạn mức chung
-    "api.grant": {"admin"},         # mở API cho hệ thống: gán/rút API, hạn mức riêng từng API
-    "usage.read": {"admin", "engineer"},
+    "catalog.read": _ALL,           # danh mục API (OpenAPI, bảng, mô tả)
+    "request.create": _ALL,         # gửi / hủy phiếu yêu cầu của chính mình
+    "client.self": _ALL,            # tạo / tạo lại secret / thu hồi client của chính mình
+    "api.read": {"admin"},
+    "api.edit": {"admin"},
+    "api.publish": {"admin"},       # rollback, ngừng hỗ trợ, gỡ, runtime
+    "request.review": {"admin"},    # duyệt / từ chối phiếu
+    "grant.manage": {"admin"},      # cấp / sửa / thu quyền gọi API của người dùng, thu hồi client của người khác
+    "usage.read": {"admin"},
     "audit.read": {"admin"},
 }
 
@@ -63,8 +68,9 @@ def clean_groups(groups: list[str] | None) -> list[str]:
 
 
 def roles_from_groups(groups: list[str] | None) -> list[str]:
+    """Vai trò theo nhóm LDAP; ai đăng nhập được Keycloak realm cũng có vai trò "user"."""
     groups = clean_groups(groups)
-    return sorted(r for r, g in S.ROLE_GROUPS.items() if g in groups)
+    return sorted({"user"} | {r for r, g in S.ROLE_GROUPS.items() if g in groups})
 
 
 def _access(tok: dict) -> dict:
@@ -79,7 +85,7 @@ async def login(request: Request, next: str = "/portal/") -> RedirectResponse:
     state, nonce, verifier = secrets.token_urlsafe(24), secrets.token_urlsafe(24), secrets.token_urlsafe(48)
     if not next.startswith("/portal/"):
         next = "/portal/"
-    await redis.set(f"dap:oidc:{state}", json.dumps({"v": verifier, "n": nonce, "next": next}), ex=600)
+    await redis.set(f"dapi:oidc:{state}", json.dumps({"v": verifier, "n": nonce, "next": next}), ex=600)
     params = {
         "client_id": S.PORTAL_CLIENT_ID, "response_type": "code", "scope": "openid profile email",
         "redirect_uri": f"{S.PORTAL_URL}/portal/auth/callback", "state": state, "nonce": nonce,
@@ -107,7 +113,7 @@ async def callback(request: Request, code: str = "", state: str = "", error: str
 
     if error:
         return _page("Sign-in failed", f"Keycloak returned an error: {error}", 401)
-    raw = await redis.getdel(f"dap:oidc:{state}") if state else None
+    raw = await redis.getdel(f"dapi:oidc:{state}") if state else None
     if not raw:
         return _page("Sign-in session expired", "Please sign in again.", 400)
     pending = json.loads(raw)
@@ -139,7 +145,7 @@ async def callback(request: Request, code: str = "", state: str = "", error: str
                "email": claims.get("email", ""), "roles": roles, "groups": clean_groups(claims.get("groups")),
                "csrf": secrets.token_urlsafe(24), "rt": tok.get("refresh_token"), "idt": tok["id_token"],
                "created": now, "checked": now, **_access(tok)}
-    await redis.set(f"dap:sess:{sid}", json.dumps(session), ex=S.SESSION_IDLE_SEC)
+    await redis.set(f"dapi:sess:{sid}", json.dumps(session), ex=S.SESSION_IDLE_SEC)
     await audit.write(User(**session), "auth.login", "user", username, {"roles": roles}, request)
     resp = RedirectResponse(pending.get("next") or "/portal/", status_code=302)
     resp.set_cookie(COOKIE, sid, httponly=True, secure=S.PORTAL_URL.startswith("https"), samesite="lax",
@@ -172,12 +178,12 @@ async def _load_session(request: Request) -> tuple[Optional[str], Optional[dict]
     sid = request.cookies.get(COOKIE)
     if not sid:
         return None, None
-    raw = await redis.get(f"dap:sess:{sid}")
+    raw = await redis.get(f"dapi:sess:{sid}")
     return sid, (json.loads(raw) if raw else None)
 
 
 async def _bearer_user(request: Request, token: str) -> User:
-    """Token người dùng do hệ thống tích hợp (SSA) chuyển sang. Kiểm chữ ký, issuer, hạn, audience dap-portal."""
+    """Token người dùng do hệ thống tích hợp (SSA) chuyển sang. Kiểm chữ ký, issuer, hạn, audience dapi-portal."""
     try:
         claims = await verify_jwt(jwks, token, S.USER_TOKEN_AUDIENCE, S.ISSUER, typ="Bearer")
     except Deny as d:
@@ -200,7 +206,7 @@ async def current_user(request: Request) -> User:
         raise HTTPException(401, "Not signed in or session expired")
     now = time.time()
     if now - session["created"] > S.SESSION_MAX_SEC:
-        await redis.delete(f"dap:sess:{sid}")
+        await redis.delete(f"dapi:sess:{sid}")
         raise HTTPException(401, "Session expired. Sign in again.")
     # Access token sắp hết hạn (hoặc phiên cũ chưa có) -> làm mới luôn, như một lần kiểm lại với Keycloak
     if now - session["checked"] > S.SESSION_RECHECK_SEC or session.get("at_exp", 0) - now < 60:
@@ -208,7 +214,7 @@ async def current_user(request: Request) -> User:
         session = await _recheck(session)
         if session is None:
             from . import audit
-            await redis.delete(f"dap:sess:{sid}")
+            await redis.delete(f"dapi:sess:{sid}")
             await audit.write("system", "auth.session_revoked", "session", sid[:8],
                               {"reason": "Keycloak refused the refresh or the user left the group"}, request)
             raise HTTPException(401, "Session revoked: account disabled, signed out of SSO, or access removed")
@@ -216,7 +222,7 @@ async def current_user(request: Request) -> User:
             from . import audit
             await audit.write(session["username"], "auth.roles_changed", "user", session["username"],
                               {"before": before, "after": session["roles"]}, request)
-    await redis.set(f"dap:sess:{sid}", json.dumps(session), ex=S.SESSION_IDLE_SEC)  # gia hạn nhàn rỗi
+    await redis.set(f"dapi:sess:{sid}", json.dumps(session), ex=S.SESSION_IDLE_SEC)  # gia hạn nhàn rỗi
     user = User(**{k: session[k] for k in ("sub", "username", "name", "email", "roles", "csrf")},
                 groups=session.get("groups", []), token=session.get("at", ""))
     if request.method not in ("GET", "HEAD", "OPTIONS"):
@@ -237,7 +243,7 @@ def require(perm: str):
 async def logout(request: Request, user: User = Depends(current_user)) -> JSONResponse:
     from . import audit
     sid, session = await _load_session(request)
-    await redis.delete(f"dap:sess:{sid}")
+    await redis.delete(f"dapi:sess:{sid}")
     await audit.write(user, "auth.logout", "user", user.username, None, request)
     params = {"client_id": S.PORTAL_CLIENT_ID, "post_logout_redirect_uri": f"{S.PORTAL_URL}/portal/"}
     if session and session.get("idt"):

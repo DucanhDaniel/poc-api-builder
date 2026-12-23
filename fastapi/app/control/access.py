@@ -3,19 +3,25 @@
   Lúc soạn/đăng  SQL chạy bằng DANH TÍNH NGƯỜI DÙNG: token Keycloak (portal giữ trong phiên, hoặc SSA chuyển sang
                  qua header Authorization) đăng nhập StarRocks như user JWT cùng tên. StarRocks tự cưỡng chế quyền
                  của người đó: không đọc được thì không chạy thử được, không đăng được.
-  Lúc phục vụ    Mỗi HỆ THỐNG GỌI là một user StarRocks dap_sys_<mã>. Quyền của user = các bảng/view trong SQL
-                 của những API quản trị đã cấp cho hệ thống. Bảng của một API chốt lúc đăng, sau khi người đăng
-                 đã chạy thử thành công bằng quyền của mình -> không hệ thống nào đọc vượt quyền người đăng.
+  Lúc phục vụ    Người gọi là NGƯỜI DÙNG. Data API chạy bằng MỘT tài khoản dapi_runner + EXECUTE AS <người dùng>, nên
+                 StarRocks/Ranger kiểm đúng quyền của người đó. Admin duyệt phiếu yêu cầu thì DAPI cấp cho người đó
+                 SELECT trên các bảng/view trong SQL của API được duyệt (hợp mọi API đã cấp), và cho dapi_runner
+                 IMPERSONATE người đó. Bảng của một API chốt lúc đăng, sau khi người đăng chạy thử thành công bằng
+                 quyền của mình.
   Định kỳ        Nhóm sở hữu (nhóm LDAP) còn đọc được các bảng đó không: chạy thử LIMIT 0 bằng danh tính chỉ mang
                  quyền của nhóm. Mất quyền thì cảnh báo, yêu cầu chuyển chủ sở hữu; KHÔNG tự cắt API.
 
 Hai cách cưỡng chế (settings.ACCESS_BACKEND):
-  native  GRANT/REVOKE của StarRocks. Nhóm = role grp_<nhóm>; dò quyền nhóm: dap_probe SET ROLE grp_<nhóm>.
+  native  GRANT/REVOKE của StarRocks. Nhóm = role grp_<nhóm>; dò quyền nhóm: dapi_probe SET ROLE grp_<nhóm>.
   ranger  FE chạy access_control=ranger, mọi quyền là policy Ranger (dịch vụ "starrocks"). User LDAP đăng nhập qua
-          security integration dap_jwt, nhóm lấy từ LDAP (group provider). Quyền của user hệ thống là policy
-          "dap: <catalog>.<db>.<đối tượng>" do DAP ghi qua REST: MỘT policy cho mỗi đối tượng, mỗi hệ thống một item,
+          security integration dapi_jwt, nhóm lấy từ LDAP (group provider). Quyền DAPI cấp là policy
+          "dapi: <catalog>.<db>.<đối tượng>" ghi qua REST: MỘT policy cho mỗi đối tượng, mỗi người dùng một item,
           mức ưu tiên Override (Ranger không cho hai policy cùng resource cùng mức; policy nền của người quản trị dữ
-          liệu ở mức Normal). Dò quyền nhóm: user dap_probe_<nhóm>, thuộc đúng nhóm đó (group provider file của FE).
+          liệu ở mức Normal); và policy "dapi: impersonate" (resource user = những người đã được cấp, item dapi_runner).
+          Dò quyền nhóm: user dapi_probe_<nhóm>, thuộc đúng nhóm đó (group provider file của FE).
+EXECUTE AS chỉ nhận user đã có trong StarRocks (user ảo của security integration không được). Môi trường thật mỗi
+người đã có tài khoản StarRocks riêng (OIDC với FreeIPA) do nền tảng tạo; PoC: starrocks/init/05-dapi-identity.sql.
+DAPI KHÔNG tạo user: chưa có tài khoản thì không duyệt được (409 NO_DB_ACCOUNT).
 """
 
 import logging
@@ -32,7 +38,7 @@ from app import main as core
 from . import audit, db
 from . import settings as S
 
-log = logging.getLogger("dap.access")
+log = logging.getLogger("dapi.access")
 
 # Plugin OIDC của Connector/Python chỉ gửi token qua kênh TLS: StarRocks bật TLS ở 9030 (starrocks/tls-start.sh),
 # client kiểm chứng chỉ bằng CA của PoC (STARROCKS_SSL_CA).
@@ -100,7 +106,7 @@ def ranger_mode() -> bool:
 
 
 def probe_user(group: str) -> str:
-    """Ranger: user dò quyền của nhóm (data-engineers -> dap_probe_data_engineers), khớp starrocks/tls-start.sh."""
+    """Ranger: user dò quyền của nhóm (data-engineers -> dapi_probe_data_engineers), khớp starrocks/tls-start.sh."""
     return S.PROBE_USER_PREFIX + group.replace("-", "_").replace(".", "_").lower()
 
 
@@ -142,7 +148,7 @@ def views_enforced() -> bool:
         _VIEW_CHECK = (major, minor) > (4, 1) or (major, minor) == (4, 1) and patch >= 6 or \
             (major, minor) == (4, 0) and patch >= 16
         if not _VIEW_CHECK:
-            log.warning("StarRocks %s + Ranger không kiểm quyền SELECT trên view: DAP từ chối đăng API đọc view", v)
+            log.warning("StarRocks %s + Ranger không kiểm quyền SELECT trên view: DAPI từ chối đăng API đọc view", v)
     return _VIEW_CHECK
 
 
@@ -177,7 +183,7 @@ async def current_objects(name: str) -> dict[str, str]:
 
 async def kinds_of(objects: list[str], runner: Optional[core.DirectStarRocks] = None) -> dict[str, str]:
     """runner: danh tính đọc information_schema. Với Ranger, information_schema chỉ hiện đối tượng mà danh tính có
-    quyền, nên lúc đăng dùng danh tính người đăng (dap_grantor không có quyền dữ liệu nào)."""
+    quyền, nên lúc đăng dùng danh tính người đăng (dapi_grantor không có quyền dữ liệu nào)."""
     g = runner or _grantor()
     return {o: await _run(_kind, g, o) for o in objects}
 
@@ -200,12 +206,7 @@ async def drop_api_objects(name: str) -> None:
     await db.execute("DELETE FROM api_access WHERE api_name = %s", name)
 
 
-async def drop_legacy_role(name: str) -> None:
-    """Role dap_api_<tên> của cách làm cũ (mỗi API một role): không dùng nữa."""
-    await _run(_exec_many, [f"DROP ROLE IF EXISTS {core.api_role(name)}"])
-
-
-# --------------------------------------------------------------------------- user StarRocks của hệ thống gọi
+# --------------------------------------------------------------------------- quyền của người dùng gọi API
 
 
 def _privilege_sql(obj: str, kind: str, grantee: str, revoke: bool) -> list[str]:
@@ -238,36 +239,73 @@ def _catalogs(objs) -> set[str]:
     return {o.split(".")[0] for o in objs if not o.startswith("default_catalog.")}
 
 
-def system_runner(code: str) -> core.DirectStarRocks:
-    """Chạy đúng như Data API chạy cho hệ thống `code` (kết nối riêng, không pool)."""
-    return _service(core.system_user(code), core.system_password(code))
+def valid_username(username: str) -> bool:
+    return bool(core.USERNAME_RE.match(username or ""))
 
 
-async def system_desired(code: str) -> dict[str, str]:
-    """Quyền user của hệ thống phải có: bảng/view của mọi API đang đăng đã cấp cho hệ thống."""
-    rows = await db.fetch("SELECT DISTINCT x.obj, x.kind FROM system_grant g JOIN api a ON a.name = g.api_name "
-                          "JOIN api_access x ON x.api_name = a.name WHERE g.system_code = %s "
-                          "AND a.status = 'published'", code)
+def runner_as(username: str) -> core.DirectStarRocks:
+    """Chạy đúng như Data API chạy cho người dùng `username`: dapi_runner + EXECUTE AS (kết nối riêng, không pool)."""
+    def connect():
+        conn = mysql.connector.connect(user=S.RUNNER_USER, password=core.STARROCKS["password"], use_pure=True, **_SR)
+        try:
+            core.execute_as(conn, username)
+        except Exception:
+            conn.close()
+            raise
+        return conn
+    return core.DirectStarRocks(connect, label=f"{S.RUNNER_USER} as {username}")
+
+
+async def user_desired(username: str) -> dict[str, str]:
+    """Quyền người dùng phải có (do DAPI cấp): bảng/view của mọi API đang đăng đã duyệt cho người đó."""
+    rows = await db.fetch("SELECT DISTINCT x.obj, x.kind FROM user_grant g JOIN api a ON a.name = g.api_name "
+                          "JOIN api_access x ON x.api_name = a.name WHERE g.username = %s "
+                          "AND a.status = 'published'", username)
     return {r["obj"]: r["kind"] for r in rows}
 
 
-async def sync_system(code: str, actor: str, extra: Optional[dict[str, str]] = None) -> dict:
-    """Đưa quyền của user dap_sys_<code> về đúng system_desired (+ extra: quyền của bản API sắp lên, cấp TRƯỚC khi
-    Data API nạp bản mới để không có khoảnh khắc thiếu quyền). native: GRANT/REVOKE; ranger: policy Ranger."""
-    user = core.system_user(code)
-    grantee = f"USER '{user}'@'%'"
-    pw = core.system_password(code)
-    want = {**await system_desired(code), **(extra or {})}
-    have = {r["obj"]: r["kind"] for r in await db.fetch("SELECT obj, kind FROM system_access WHERE system_code = %s",
-                                                         code)}
-    stmts = [f"CREATE USER IF NOT EXISTS '{user}'@'%' IDENTIFIED BY '{pw}'",
-             f"ALTER USER '{user}'@'%' IDENTIFIED BY '{pw}'",
-             f"GRANT {S.SYSTEM_ROLE} TO USER '{user}'@'%'", f"SET DEFAULT ROLE ALL TO '{user}'@'%'"]
+def _check_db_account(username: str) -> None:
+    """Người dùng phải có tài khoản StarRocks riêng (EXECUTE AS cần user thật). DAPI chỉ kiểm, không tạo."""
+    try:
+        conn = mysql.connector.connect(user=S.GRANTOR_USER, password=S.GRANTOR_PASSWORD, use_pure=True, **_SR)
+    except mysql.connector.Error as e:
+        raise core.map_db_error(e) from e
+    try:
+        cur = conn.cursor()
+        try:
+            cur.execute(f"SHOW AUTHENTICATION FOR '{username}'@'%'")
+            cur.fetchall()
+        finally:
+            cur.close()
+    except mysql.connector.Error as e:
+        if "cannot find user" in str(e).lower():
+            raise core.ApiError(409, "NO_DB_ACCOUNT", f"{username} has no StarRocks account, so the Data API cannot "
+                                                      "run queries as them. Ask the platform team to create it first.") from e
+        raise core.map_db_error(e) from e
+    finally:
+        conn.close()
+
+
+async def sync_user(username: str, actor: str, extra: Optional[dict[str, str]] = None) -> dict:
+    """Đưa quyền DAPI cấp cho `username` về đúng user_desired (+ extra: bảng của bản API sắp lên, cấp TRƯỚC khi
+    Data API nạp bản mới để không có khoảnh khắc thiếu quyền). Còn ít nhất một API: người đó phải có tài khoản
+    StarRocks + dapi_runner impersonate được; hết API: thu SELECT và impersonate (tài khoản không đụng tới).
+    native: GRANT/REVOKE; ranger: policy Ranger."""
+    if not valid_username(username):
+        raise core.ApiError(400, "INVALID_USER", f"Invalid user name: {username!r}")
+    grantee = f"USER '{username}'@'%'"
+    runner = f"USER '{S.RUNNER_USER}'@'%'"
+    want = {**await user_desired(username), **(extra or {})}
+    have = {r["obj"]: r["kind"] for r in await db.fetch("SELECT obj, kind FROM user_access WHERE username = %s",
+                                                         username)}
     add = {o: k for o, k in want.items() if o not in have}
     drop = {o: k for o, k in have.items() if o not in want}
+    if want:
+        await _run(_check_db_account, username)
+    stmts: list[str] = []
     if ranger_mode():
-        await _run(_exec_many, stmts)            # user + role resource group; quyền dữ liệu nằm ở Ranger
-        await _ranger_sync_objects(code, want, set(want) | set(have))
+        await _ranger_sync_objects(username, want, set(want) | set(have))
+        await _ranger_sync_impersonate(username, bool(want))
     else:
         stmts += [f"GRANT USAGE ON CATALOG `{c}` TO {grantee}" for c in _catalogs(add) - _catalogs(have)]
         for o, k in add.items():
@@ -275,80 +313,91 @@ async def sync_system(code: str, actor: str, extra: Optional[dict[str, str]] = N
         for o, k in drop.items():
             stmts += _privilege_sql(o, k, grantee, revoke=True)
         stmts += [f"REVOKE USAGE ON CATALOG `{c}` FROM {grantee}" for c in _catalogs(drop) - _catalogs(want)]
-        await _run(_exec_many, stmts)
+        if want:
+            stmts.append(f"GRANT IMPERSONATE ON USER '{username}'@'%' TO {runner}")
+        elif have:
+            stmts.append(f"REVOKE IMPERSONATE ON USER '{username}'@'%' FROM {runner}")
+        if stmts:
+            await _run(_exec_many, stmts)
     async with db.transaction() as c:
         if drop:
-            await db.execute("DELETE FROM system_access WHERE system_code = %s AND obj = ANY(%s)", code, list(drop),
+            await db.execute("DELETE FROM user_access WHERE username = %s AND obj = ANY(%s)", username, list(drop),
                              conn=c)
         for o, k in add.items():
-            await db.execute("INSERT INTO system_access (system_code, obj, kind) VALUES (%s, %s, %s) "
-                             "ON CONFLICT DO NOTHING", code, o, k, conn=c)
+            await db.execute("INSERT INTO user_access (username, obj, kind) VALUES (%s, %s, %s) "
+                             "ON CONFLICT DO NOTHING", username, o, k, conn=c)
     if add or drop:
-        await audit.write(actor, "system.db_access_synced", "system", code,
-                          {"db_user": user, "granted": sorted(add), "revoked": sorted(drop)})
-    return {"db_user": user, "granted": sorted(add), "revoked": sorted(drop)}
+        await audit.write(actor, "user.db_access_synced", "user", username,
+                          {"granted": sorted(add), "revoked": sorted(drop), "impersonate": bool(want)})
+    return {"user": username, "granted": sorted(add), "revoked": sorted(drop)}
+
+
+async def users_of(name: str) -> list[str]:
+    return [r["username"] for r in await db.fetch(
+        "SELECT username FROM user_grant WHERE api_name = %s ORDER BY username", name)]
+
+
+async def sync_users(usernames, actor: str, extra: Optional[dict[str, str]] = None) -> None:
+    for u in usernames:
+        await sync_user(u, actor, extra)
 
 
 # --------------------------------------------------------------------------- policy Ranger (ACCESS_BACKEND=ranger)
 
 
 def policy_name(obj: str) -> str:
-    return f"dap: {obj}"
+    return f"dapi: {obj}"
 
 
-async def _ranger_sync_objects(code: str, want: dict[str, str], touched: set[str]) -> None:
-    """Dựng lại policy "dap: <obj>" của từng đối tượng bị ảnh hưởng: item cho mọi hệ thống đang giữ đối tượng đó
-    (các hệ thống khác theo system_access, hệ thống `code` theo want). Policy không còn hệ thống nào thì xóa.
-    So với bản đang có trên Ranger, khác mới ghi: chạy lại nhiều lần được, và sửa tay trên Ranger bị đưa về đúng."""
+IMPERSONATE_POLICY = "dapi: impersonate API callers"
+
+
+async def _ranger_sync_objects(username: str, want: dict[str, str], touched: set[str]) -> None:
+    """Dựng lại policy "dapi: <obj>" của từng đối tượng bị ảnh hưởng: item cho mọi người dùng đang giữ đối tượng đó
+    (người khác theo user_access, `username` theo want). Policy không còn ai thì xóa. So với bản đang có trên Ranger,
+    khác mới ghi: chạy lại nhiều lần được, và sửa tay trên Ranger bị đưa về đúng."""
     from . import ranger as R
 
     if not touched:
         return
-    rows = await db.fetch("SELECT system_code, obj, kind FROM system_access WHERE obj = ANY(%s) AND system_code <> %s",
-                          list(touched), code)
+    rows = await db.fetch("SELECT username, obj, kind FROM user_access WHERE obj = ANY(%s) AND username <> %s",
+                          list(touched), username)
     holders: dict[str, set[str]] = {o: set() for o in touched}
     kinds = {r["obj"]: r["kind"] for r in rows}
     for r in rows:
-        holders[r["obj"]].add(r["system_code"])
+        holders[r["obj"]].add(r["username"])
     for o, k in want.items():
-        holders[o].add(code)
+        holders[o].add(username)
         kinds[o] = k
-    kinds.update({o: k for o, k in (await _have_kinds(code, touched)).items() if o not in kinds})
-    # API (đang đăng, đã cấp) của từng hệ thống đọc đối tượng: để mô tả + nhãn policy dễ đọc trên Ranger / SSA
-    apis = await db.fetch("SELECT g.system_code, x.obj, g.api_name FROM system_grant g JOIN api a ON a.name = g.api_name "
+    kinds.update({r["obj"]: r["kind"] for r in await db.fetch(
+        "SELECT obj, kind FROM user_access WHERE username = %s AND obj = ANY(%s)", username, list(touched))
+        if r["obj"] not in kinds})
+    # API (đang đăng, đã cấp) của từng người đọc đối tượng: để mô tả + nhãn policy dễ đọc trên Ranger / SSA
+    apis = await db.fetch("SELECT g.username, x.obj, g.api_name FROM user_grant g JOIN api a ON a.name = g.api_name "
                           "AND a.status = 'published' JOIN api_access x ON x.api_name = a.name WHERE x.obj = ANY(%s)",
                           list(touched))
     via: dict[tuple[str, str], set[str]] = {}
     for r in apis:
-        via.setdefault((r["system_code"], r["obj"]), set()).add(r["api_name"])
-    names = {r["code"]: r["name"] for r in await db.fetch("SELECT code, name FROM system WHERE code = ANY(%s)",
-                                                          sorted({s for h in holders.values() for s in h}))}
+        via.setdefault((r["username"], r["obj"]), set()).add(r["api_name"])
     try:
         async with R.client() as c:
-            for s in sorted({s for h in holders.values() for s in h}):
-                await R.ensure_user(c, core.system_user(s),
-                                    f"Data API client system {s}: {names.get(s, s)}. Managed by DAP.")
+            for u in sorted({u for h in holders.values() for u in h}):
+                await R.ensure_user(c, u, f"SSA user {u} (Data API caller)")
             for obj in sorted(touched):
                 have = await R.get_policy(c, policy_name(obj))
-                systems = sorted(holders[obj])
-                if not systems:
+                users = sorted(holders[obj])
+                if not users:
                     if have:
                         await R.delete_policy(c, have["id"])
                     continue
-                body = _policy_body(obj, kinds.get(obj, "TABLE"), systems, names, via)
+                body = _policy_body(obj, kinds.get(obj, "TABLE"), users, via)
                 if have is None or not R.same_policy(have, body) or have.get("policyPriority") != 1:
                     await R.upsert_policy(c, body)
     except (R.RangerError, httpx.HTTPError) as e:
         raise core.ApiError(502, "RANGER_UNAVAILABLE", f"Could not write Ranger policy: {str(e)[:300]}") from e
 
 
-async def _have_kinds(code: str, objs: set[str]) -> dict[str, str]:
-    return {r["obj"]: r["kind"] for r in await db.fetch(
-        "SELECT obj, kind FROM system_access WHERE system_code = %s AND obj = ANY(%s)", code, list(objs))}
-
-
-def _policy_body(obj: str, kind: str, systems: list[str], names: dict[str, str],
-                 via: dict[tuple[str, str], set[str]]) -> dict:
+def _policy_body(obj: str, kind: str, users: list[str], via: dict[tuple[str, str], set[str]]) -> dict:
     from . import ranger as R
 
     catalog, dbname, name = obj.split(".")
@@ -357,31 +406,47 @@ def _policy_body(obj: str, kind: str, systems: list[str], names: dict[str, str],
     if res_kind == "table":   # StarRocks + Ranger kiểm quyền theo từng cột được quét
         resources["column"] = {"values": ["*"]}
     parts, labels = [], {R.LABEL}
-    for s in systems:
-        a = sorted(via.get((s, obj), set()))
-        parts.append(f"{s} ({names.get(s, s)})" + (f" via {', '.join(a)}" if a else ""))
-        labels.add(f"dap-system:{s}")
-        labels.update(f"dap-api:{x}" for x in a)
+    for u in users:
+        a = sorted(via.get((u, obj), set()))
+        parts.append(u + (f" via {', '.join(a)}" if a else ""))
+        labels.update(f"dapi-api:{x}" for x in a)
     return {
         "service": R.SERVICE, "name": policy_name(obj), "policyPriority": 1, "isEnabled": True, "isAuditEnabled": True,
-        "description": (f"Data API Platform: client systems allowed to read {obj}. " + "; ".join(parts) +
-                        ". Managed by DAP through API grants in the DAP portal. Do not edit manually.")[:1000],
+        "description": (f"Data API Platform: users approved to call APIs that read {obj}. " + "; ".join(parts) +
+                        ". Managed by DAPI from approved access requests in SSA. Do not edit manually.")[:1000],
         "policyLabels": sorted(labels),
         "resources": resources,
-        "policyItems": [{"users": [core.system_user(s)], "accesses": [{"type": "select", "isAllowed": True}]}
-                        for s in systems],
+        "policyItems": [{"users": [u], "accesses": [{"type": "select", "isAllowed": True}]} for u in users],
     }
 
 
-async def systems_of(name: str) -> list[str]:
-    return [r["system_code"] for r in await db.fetch(
-        "SELECT g.system_code FROM system_grant g JOIN system s ON s.code = g.system_code WHERE g.api_name = %s "
-        "ORDER BY g.system_code", name)]
+async def _ranger_sync_impersonate(username: str, keep: bool) -> None:
+    """Policy "dapi: impersonate API callers": dapi_runner được EXECUTE AS đúng những người còn ít nhất một API."""
+    from . import ranger as R
 
-
-async def sync_systems(codes, actor: str, extra: Optional[dict[str, str]] = None) -> None:
-    for code in codes:
-        await sync_system(code, actor, extra)
+    users = {r["username"] for r in await db.fetch("SELECT DISTINCT username FROM user_access WHERE username <> %s",
+                                                   username)}
+    if keep:
+        users.add(username)
+    try:
+        async with R.client() as c:
+            have = await R.get_policy(c, IMPERSONATE_POLICY)
+            if not users:
+                if have:
+                    await R.delete_policy(c, have["id"])
+                return
+            await R.ensure_user(c, S.RUNNER_USER, "DAPI Data API runner: EXECUTE AS approved API callers")
+            body = {"service": R.SERVICE, "name": IMPERSONATE_POLICY, "isEnabled": True, "isAuditEnabled": True,
+                    "description": "Data API Platform: the Data API account runs each API call as the calling user "
+                                   "(EXECUTE AS). Users are added when an access request is approved in SSA. "
+                                   "Managed by DAPI. Do not edit manually.",
+                    "policyLabels": [R.LABEL], "resources": {"user": {"values": sorted(users)}},
+                    "policyItems": [{"users": [S.RUNNER_USER],
+                                     "accesses": [{"type": "impersonate", "isAllowed": True}]}]}
+            if have is None or not R.same_policy(have, body):
+                await R.upsert_policy(c, body)
+    except (R.RangerError, httpx.HTTPError) as e:
+        raise core.ApiError(502, "RANGER_UNAVAILABLE", f"Could not write Ranger policy: {str(e)[:300]}") from e
 
 
 async def _run(fn, *args):
