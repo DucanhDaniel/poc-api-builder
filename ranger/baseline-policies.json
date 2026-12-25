@@ -12,7 +12,8 @@
       "om_reader": "OpenMetadata: thu thập metadata",
       "data_viewer": "User xem dữ liệu chung",
       "dapi_runner": "DAPI Data API: chạy mọi API bằng EXECUTE AS người gọi (policy impersonate do DAPI quản lý), không có quyền dữ liệu",
-      "dapi_grantor": "DAPI control plane: kiểm người được duyệt đã có tài khoản StarRocks (SHOW AUTHENTICATION FOR), không có quyền dữ liệu"
+      "dapi_grantor": "DAPI control plane: kiểm người được duyệt đã có tài khoản StarRocks (SHOW AUTHENTICATION FOR), không có quyền dữ liệu",
+      "dapi_exporter": "DAPI export worker: đọc + xóa bảng tạm dapi_tmp, ghi ra object storage (INSERT INTO FILES); không đọc được bảng dữ liệu nào khác"
     }
   },
   "policies": [
@@ -64,6 +65,34 @@
       "policyLabels": ["baseline"],
       "resources": {"catalog": {"values": ["default_catalog"]}, "database": {"values": ["information_schema"]}, "table": {"values": ["*"]}, "column": {"values": ["*"]}},
       "policyItems": [{"groups": ["public"], "accesses": [{"type": "select", "isAllowed": true}]}]
+    },
+    {
+      "name": "nen: dapi_tmp - tao bang",
+      "description": "Xuất kết quả (?disposition=export): mọi người dùng được tạo bảng trong dapi_tmp. DAPI chạy CTAS bằng dapi_runner + EXECUTE AS người gọi vào bảng `<người gọi>@<api>@<job>`, nên Ranger lọc dòng/che cột như khi gọi API.",
+      "policyLabels": ["baseline", "export"],
+      "resources": {"catalog": {"values": ["default_catalog"]}, "database": {"values": ["dapi_tmp"]}},
+      "policyItems": [{"groups": ["public"], "accesses": [{"type": "create table", "isAllowed": true}]}]
+    },
+    {
+      "name": "nen: dapi_tmp - bang cua minh",
+      "description": "Mỗi người chỉ đọc/ghi/xóa bảng có tên bắt đầu bằng tên mình và '@' ({USER} = người đang chạy, kể cả dưới EXECUTE AS). '@' không có trong tên người dùng hợp lệ nên user 'a' không khớp bảng của 'a.b'.",
+      "policyLabels": ["baseline", "export"],
+      "resources": {"catalog": {"values": ["default_catalog"]}, "database": {"values": ["dapi_tmp"]}, "table": {"values": ["{USER}@*"]}, "column": {"values": ["*"]}},
+      "policyItems": [{"groups": ["public"], "accesses": [{"type": "select", "isAllowed": true}, {"type": "insert", "isAllowed": true}, {"type": "drop", "isAllowed": true}, {"type": "alter", "isAllowed": true}]}]
+    },
+    {
+      "name": "nen: dapi_tmp - exporter",
+      "description": "dapi_exporter đọc và xóa mọi bảng tạm trong dapi_tmp (ghi ra file xong thì xóa; dọn bảng bị bỏ lại).",
+      "policyLabels": ["baseline", "export"],
+      "resources": {"catalog": {"values": ["default_catalog"]}, "database": {"values": ["dapi_tmp"]}, "table": {"values": ["*"]}, "column": {"values": ["*"]}},
+      "policyItems": [{"users": ["dapi_exporter"], "accesses": [{"type": "select", "isAllowed": true}, {"type": "drop", "isAllowed": true}]}]
+    },
+    {
+      "name": "nen: exporter - INSERT INTO FILES",
+      "description": "INSERT INTO FILES(...) bị kiểm như INSERT vào bảng giả table_function_table. Chỉ dapi_exporter: người dùng không tự ghi file ra object storage được.",
+      "policyLabels": ["baseline", "export"],
+      "resources": {"catalog": {"values": ["*"]}, "database": {"values": ["*"]}, "table": {"values": ["table_function_table"]}},
+      "policyItems": [{"users": ["dapi_exporter"], "accesses": [{"type": "insert", "isAllowed": true}]}]
     },
     {
       "_comment": "Resource system=* đã có policy mặc định 'all - system' (Ranger không cho hai policy trùng resource): thêm item vào đó. dapi_grantor tạo user native cho người gọi API (CREATE USER cần GRANT trên SYSTEM); không có quyền dữ liệu.",

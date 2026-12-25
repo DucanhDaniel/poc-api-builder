@@ -325,7 +325,7 @@ async function showHistory() {
 let exMode = "ws", trash = null, catalog = null;
 const expanded = { home: true, fav: true, trash: false };
 const colCache = new Map();
-function showEditor() { if (/^#\/(admin|apis|catalog|my-apis)/.test(location.hash)) location.hash = "#/"; }
+function showEditor() { if (/^#\/(admin|apis|catalog|my-apis|my-exports)/.test(location.hash)) location.hash = "#/"; }
 async function renderTree() {
   const el = $("#tree"), q = $("#ex-q").value.trim().toLowerCase();
   const match = (s) => !q || s.toLowerCase().includes(q);
@@ -521,7 +521,8 @@ async function openShare() {
     const types = Object.fromEntries(Object.entries(params).map(([n, p]) => [n, p.format ? `${p.type}:${p.format}` : p.type]));
     const an2 = await api("POST", "/analyze", { sql, param_types: types });
     if (!an2.ok) throw new ApiError(400, "The parameterized SQL failed: " + an2.error);
-    Object.assign(w, { sql, params, test, dateRange, response: Object.fromEntries(an2.columns.map(c => [c.name, c.type])) });
+    Object.assign(w, { sql, params, test, dateRange, response: Object.fromEntries(an2.columns.map(c => [c.name, c.type])),
+      suggestedKey: an2.suggested_key || [] });
     await step2();
   }
 
@@ -537,8 +538,9 @@ async function openShare() {
       owner_group: cur_?.api?.owner_group || g.groups[0] || "", pii: (pub.tags || []).includes("PII.Sensitive"),
       max_days: pub.max_date_range_days || 62, cache: pub.cache_ttl_sec ?? 300, max_limit: pub.max_limit || 5000,
       timeout: pub.timeout_sec ?? ME.share_defaults?.timeout_sec ?? 60,
-      // Khóa phân trang: bản đang chạy giữ nguyên; API mới thì đoán cột id (người đăng sửa được)
-      pag_keys: pub.pagination ? [].concat(pub.pagination.key) : Object.keys(w.response).filter(c => /^id$|_id$/i.test(c)).slice(0, 1),
+      // Khóa phân trang (bắt buộc): bản đang chạy giữ nguyên; API mới lấy đề xuất của server (cột id, các cột
+      // GROUP BY, câu một dòng), người đăng sửa được
+      pag_keys: pub.pagination ? [].concat(pub.pagination.key) : [...(w.suggestedKey || [])],
     };
     i.pag_keys = i.pag_keys.filter(c => c in w.response);   // SQL đổi cột thì bỏ khóa không còn
     i.path ||= pub.path || `/v1/ssa/${i.name.replace(/_/g, "-")}`;
@@ -567,7 +569,7 @@ async function openShare() {
     const hint = h("span", { class: "hint" });
     const draw = () => hint.replaceChildren(i.pag_keys.length
       ? `Callers read every row page by page with next_cursor, ordered by ${i.pag_keys.join(", ")}. The combination must be unique and never NULL, for example an ID or the GROUP BY columns.`
-      : `No pagination: callers get only the first ${fmtN(Number(i.max_limit) || 0)} rows. Pick an ID, or the GROUP BY columns, to let them read everything.`);
+      : `Required. Every API returns its rows page by page: pick the column(s) that identify a row, unique and never NULL (an ID, or the GROUP BY columns).`);
     const toggle = (c, on) => {
       const set = new Set(i.pag_keys); on ? set.add(c) : set.delete(c);
       i.pag_keys = Object.keys(w.response).filter(x => set.has(x)); draw();
@@ -599,6 +601,7 @@ async function openShare() {
   // ---- Bước 3: chạy thử
   async function step3() {
     if (!/^[a-z][a-z0-9_]*$/.test(w.info.name)) throw new ApiError(400, "API name may contain only lowercase letters, digits and underscores");
+    if (!w.info.pag_keys?.length) throw new ApiError(400, "Pick a pagination key: the column(s) that identify a row, unique and never NULL (an ID, or the GROUP BY columns)");
     setStep(2);
     const out = h("div", {});
     const testInputs = Object.entries(w.params).map(([n, p]) => h("label", { class: "field" }, h("span", {}, `${n} · ${TYPE_LABEL(p)}`),
@@ -619,7 +622,7 @@ async function openShare() {
       const tuples = b.items.map(row => JSON.stringify(keys.map(k => row[k] ?? null)));
       const nulls = keys.length ? b.items.filter(row => keys.some(k => row[k] == null)).length : 0;
       const dups = tuples.length - new Set(tuples).size;
-      const pageNote = keys.length ? ` · page ${page}` + (b.has_more ? ", more pages available" : ", last page") : (b.has_more ? " · more rows exist but callers cannot page without a key" : "");
+      const pageNote = ` · page ${page}` + (b.has_more ? ", more pages available" : ", last page");
       out.replaceChildren(h("div", { class: "callout good" }, `✓ ${b.items.length} rows · ${r.ms} ms${pageNote}`,
           b.next_cursor ? h("button", { class: "link", style: "margin-left: 12px", onclick: guard(() => run(b.next_cursor, page + 1)) }, "Next page") : "",
           page > 1 ? h("button", { class: "link", style: "margin-left: 12px", onclick: guard(() => run()) }, "First page") : ""),
@@ -690,6 +693,7 @@ async function init() {   // chạy sau khi mọi script (kể cả ssa-admin.js
   $("#nav-requests").hidden = !can("request.review");
   $("#nav-api-access").hidden = !can("grant.manage");
   $("#nav-apis").hidden = !can("api.read");
+  $("#nav-exports").hidden = !(ME.export_enabled && can("client.self"));
   $("#logout").addEventListener("click", async () => {
     const r = await fetch("/portal/auth/logout", { method: "POST", headers: { "X-CSRF-Token": ME.csrf }, credentials: "same-origin" });
     location.href = r.ok ? (await r.json()).redirect : "/portal/ssa";

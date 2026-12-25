@@ -1,0 +1,73 @@
+# Benchmark (bench/README.md): 50 cột (số, ngày, giờ, chuỗi ngắn, 4 chuỗi 128 ký tự). max_limit chỉ để đo.
+name: bench_wide
+path: /v1/bench/wide
+group: bench
+owner: bench
+summary: Benchmark, bảng rộng 50 cột
+timeout_sec: 300
+default_limit: 1000
+max_limit: 500000
+cache_ttl_sec: 0
+pagination:
+  key: id
+  initial: 0
+response:
+  id: int
+  i01: int
+  i02: int
+  i03: int
+  i04: int
+  i05: int
+  i06: int
+  i07: int
+  i08: int
+  i09: int
+  i10: int
+  f01: float
+  f02: float
+  f03: float
+  f04: float
+  f05: float
+  f06: float
+  f07: float
+  f08: float
+  f09: float
+  f10: float
+  d01: date
+  d02: date
+  d03: date
+  d04: date
+  d05: date
+  t01: datetime
+  t02: datetime
+  t03: datetime
+  t04: datetime
+  t05: datetime
+  s01: str
+  s02: str
+  s03: str
+  s04: str
+  s05: str
+  s06: str
+  s07: str
+  s08: str
+  s09: str
+  s10: str
+  s11: str
+  s12: str
+  s13: str
+  s14: str
+  s15: str
+  l01: str
+  l02: str
+  l03: str
+  l04: str
+sql: |
+  SELECT id, i01, i02, i03, i04, i05, i06, i07, i08, i09, i10,
+         f01, f02, f03, f04, f05, f06, f07, f08, f09, f10,
+         d01, d02, d03, d04, d05, t01, t02, t03, t04, t05,
+         s01, s02, s03, s04, s05, s06, s07, s08, s09, s10, s11, s12, s13, s14, s15,
+         l01, l02, l03, l04
+  FROM default_catalog.bench.wide
+  WHERE id > :_after
+  ORDER BY id

@@ -248,6 +248,20 @@ class Guard:
         return p
 
     async def admit(self, scope: dict, api: str, timeout_sec: int) -> Ticket:
+        ticket, p = await self.authenticate(scope, api)
+        ip = ticket.ip
+        g = (p.get("g") or {}).get(api)
+        if g is None:
+            raise _attach(Deny(403, "API_NOT_GRANTED", f"You have not been granted access to {api}",
+                               "Request access in SSA (API catalog > Request access)"), ticket)
+        if not ip_allowed(ip, g.get("ips") or []):
+            raise _attach(Deny(403, "IP_NOT_ALLOWED", f"IP {ip} is not allowed for {api}",
+                               "Call from an IP approved for this API, or file a request to add it"), ticket)
+        return await self._rate(ticket, p, g, api, timeout_sec)
+
+    async def authenticate(self, scope: dict, api: str = "") -> tuple[Ticket, dict]:
+        """Bước 1-2: token hợp lệ, client còn hiệu lực. Trả (ticket, chính sách của client). Dùng riêng cho
+        /jobs/... (kết quả xuất file): quyền trên đúng API của job do handler kiểm theo chính sách này."""
         await refresh_proxy_hosts()
         ip = client_ip(scope)
         rid = header(scope, b"x-request-id") or str(uuid.uuid4())
@@ -279,14 +293,9 @@ class Guard:
         if claims.get("iat", 0) < p.get("nbf", 0):
             raise _attach(Deny(401, "TOKEN_REVOKED", "Token was issued before the client secret changed",
                                "Request a new token with the current secret", bad), ticket)
-        g = (p.get("g") or {}).get(api)
-        if g is None:
-            raise _attach(Deny(403, "API_NOT_GRANTED", f"You have not been granted access to {api}",
-                               "Request access in SSA (API catalog > Request access)"), ticket)
-        if not ip_allowed(ip, g.get("ips") or []):
-            raise _attach(Deny(403, "IP_NOT_ALLOWED", f"IP {ip} is not allowed for {api}",
-                               "Call from an IP approved for this API, or file a request to add it"), ticket)
+        return ticket, p
 
+    async def _rate(self, ticket: Ticket, p: dict, g: dict, api: str, timeout_sec: int) -> Ticket:
         day, ttl = _quota_day()
         u = p["u"]
         hold_ms = (timeout_sec + 5) * 1000
@@ -296,7 +305,7 @@ class Guard:
             res = await self.admit_script(
                 keys=[f"dapi:rl:u:{u}", f"dapi:q:u:{u}:{day}", f"dapi:conc:u:{u}", f"dapi:aconc:{api}",
                       f"dapi:rl:u:{u}:{api}", f"dapi:q:u:{u}:{api}:{day}", f"dapi:conc:u:{u}:{api}"],
-                args=[0, 1, 0, 0, rid, hold_ms, ttl, 0, g.get("rpm", 0), g.get("burst", 1), 0, 0])
+                args=[0, 1, 0, 0, ticket.rid, hold_ms, ttl, 0, g.get("rpm", 0), g.get("burst", 1), 0, 0])
         except aioredis.RedisError as e:
             # Không kiểm được tốc độ: vẫn phục vụ (quyền đã qua). Trần tài nguyên vẫn do StarRocks giữ.
             log.warning("Redis lỗi khi kiểm hạn mức của %s: %s", u, e)
@@ -392,6 +401,9 @@ def ip_allowed(ip: str, cidrs: list[str]) -> bool:
 
 
 _DB_TIMING = re.compile(r"\bdb;dur=([\d.]+)")
+# Kết quả xuất file (app/export.py): chỉ xác thực ở đây; handler kiểm job thuộc người gọi và người đó còn được gọi
+# đúng API của job từ IP này. Không tính vào hạn mức gọi API, không ghi usage.
+JOBS_PREFIX = "/jobs/"
 
 
 class GuardMiddleware:
@@ -406,6 +418,8 @@ class GuardMiddleware:
     async def __call__(self, scope: dict, receive: Callable, send: Callable) -> None:
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
+        if scope["path"].startswith(JOBS_PREFIX):
+            return await self._jobs(scope, receive, send)
         hit = self.resolve(scope["path"])
         if hit is None:
             return await self.app(scope, receive, send)
@@ -413,11 +427,7 @@ class GuardMiddleware:
         try:
             ticket = await self.guard.admit(scope, api, timeout_sec)
         except Deny as d:
-            body = {"error": {k: v for k, v in (("code", d.code), ("message", d.message), ("hint", d.hint)) if v}}
-            headers = [(b"content-type", b"application/json")]
-            headers += [(k.lower().encode(), v.encode()) for k, v in d.headers.items()]
-            await send({"type": "http.response.start", "status": d.status, "headers": headers})
-            await send({"type": "http.response.body", "body": json.dumps(body, ensure_ascii=False).encode()})
+            await _deny(send, d)
             t = getattr(d, "ticket", None)
             if t is not None:
                 t.conc_key = t.grant_conc_key = None
@@ -452,3 +462,27 @@ class GuardMiddleware:
         finally:
             await self.guard.finish(ticket, state["status"], state["code"], state["cache"], state["rows"],
                                     state["db_ms"])
+
+    async def _jobs(self, scope: dict, receive: Callable, send: Callable) -> None:
+        try:
+            ticket, p = await self.guard.authenticate(scope)
+        except Deny as d:
+            return await _deny(send, d)
+        st = scope.setdefault("state", {})
+        st.update(dapi_user=ticket.user, dapi_grants=p.get("g") or {}, dapi_ip=ticket.ip)
+
+        async def send_wrapper(message: dict) -> None:
+            if message["type"] == "http.response.start":
+                message = {**message, "headers": list(message.get("headers", [])) +
+                           [(b"x-request-id", ticket.rid.encode())]}
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
+
+
+async def _deny(send: Callable, d: Deny) -> None:
+    body = {"error": {k: v for k, v in (("code", d.code), ("message", d.message), ("hint", d.hint)) if v}}
+    headers = [(b"content-type", b"application/json")]
+    headers += [(k.lower().encode(), v.encode()) for k, v in d.headers.items()]
+    await send({"type": "http.response.start", "status": d.status, "headers": headers})
+    await send({"type": "http.response.body", "body": json.dumps(body, ensure_ascii=False).encode()})

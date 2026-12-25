@@ -10,6 +10,8 @@ max_limit: 1000
 date_range: [from_date, to_date]
 max_date_range_days: 31
 cache_ttl_sec: 600
+pagination:
+  key: [province, call_type]
 params:
   from_date: {type: date, required: true}
   to_date:   {type: date, required: true}

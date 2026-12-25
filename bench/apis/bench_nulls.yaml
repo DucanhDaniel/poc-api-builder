@@ -1,0 +1,21 @@
+# Benchmark: cột có NULL (bench/golden.py). Cột response được NULL (trừ cột khóa phân trang): null trong JSON, ô trống trong CSV.
+name: bench_nulls
+path: /v1/bench/nulls
+group: bench
+owner: bench
+summary: Benchmark, cột có NULL
+timeout_sec: 30
+default_limit: 100
+max_limit: 100
+cache_ttl_sec: 0
+pagination:
+  key: id
+  initial: 0
+response:
+  id: int
+  s: str
+sql: |
+  SELECT id, CASE WHEN id = 2 THEN NULL ELSE s END AS s
+  FROM default_catalog.bench.types
+  WHERE id > :_after
+  ORDER BY id

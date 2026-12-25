@@ -1,19 +1,17 @@
-# PoC lớp Data API trên Lakehouse — FastAPI · Data API Platform
-# (WSO2 MI đã thử ngày 04/12/2026 và gỡ khỏi stack ngày 08/12/2026. DAB gỡ cùng lúc, cài lại ngày 11/12/2026 ở profile dab.
-#  Fusio và bản thử Gitea gỡ ngày 16/12/2026.)
+# PoC lớp Data API trên Lakehouse: Data API Platform (DAPI)
+# (WSO2 MI thử 04/12/2026, DAB thử 04/12 và 11/12, Fusio và Gitea gỡ 16/12; Kong gateway, Data API đời đầu (profile
+#  fastapi + trang quản trị fastapi-admin), OpenMetadata của stack, DAB và k6 gỡ 25/12/2026.)
 #
-#   client ──► Kong gateway ──► Data API (fastapi) ──► StarRocks ──► Iceberg (HMS + HDFS)
-#                                     │                      ▲
-#                                     └── Redis (cache)      └── OpenMetadata (profile openmetadata)
-#
-# Hạ tầng luôn chạy. Data API (profile fastapi) đăng ký alias mạng "data-api:8080": gateway, k6, om-ingest chỉ trỏ
-# vào alias này, không trỏ thẳng tên service.
+#   hệ thống khác ──► netserve (HTTPS :9443) ──► dapi-api ──► StarRocks ──► Iceberg (HMS + HDFS)
+#                                                    │
+#                                                    ├── redis (cache kết quả)
+#                                                    └── dapi-redis (chính sách, hạn mức, job export)
 #
 #   docker compose up -d --build              # profile lấy từ COMPOSE_PROFILES trong .env
 #
-# Profile phụ: openmetadata (OM server + MySQL + Elasticsearch, ~3 GB RAM), loadtest (k6), om-ingest (CLI ingestion),
-# sso (OpenLDAP + Keycloak: đăng nhập tập trung bằng tài khoản LDAP), netserve (proxy HTTPS + CA nội bộ +
-# hệ thống mẫu dapi-client gọi API từ mạng khác), dab (Data API builder + ProxySQL viết lại SQL cho StarRocks).
+# Profile: dapi (dapi-api, dapi-portal, export worker, MinIO), sso (OpenLDAP + Keycloak), netserve (proxy HTTPS + CA
+# nội bộ + hệ thống mẫu dapi-client gọi API từ mạng khác), ranger (Apache Ranger), om-ingest (CLI ingestion vào
+# OpenMetadata có sẵn trên máy).
 
 name: poc-data-api
 
@@ -33,28 +31,13 @@ volumes:
   metastore_db_data:
   starrocks_fe_meta:
   starrocks_be_storage:
-  om_mysql_data:
-  om_es_data:
   ldap_data:         # cấu hình cn=config + dữ liệu OpenLDAP (xóa volume = nạp lại dữ liệu mẫu)
   keycloak_db:       # Postgres của Keycloak (realm, client, user đã import từ LDAP, session)
   pki:               # CA riêng + cert netserve; khóa riêng chỉ nằm ở đây (ca.crt chép ra ./tls/ca.crt)
   dapi_db:            # Postgres của Data API Platform: API + phiên bản, hệ thống kết nối, audit, usage
   dapi_redis:         # chính sách truy cập + bộ đếm hạn mức (AOF, không bao giờ evict)
+  dapi_minio:         # file kết quả export (tự xóa sau 1 ngày, luật lifecycle do minio-init đặt)
   ranger_db:         # Postgres của Apache Ranger Admin (policy, user/nhóm đồng bộ từ LDAP)
-
-x-data-api: &data-api
-  restart: unless-stopped
-  depends_on:
-    starrocks-init:
-      condition: service_completed_successfully
-    redis:
-      condition: service_healthy
-  ports:
-    - "127.0.0.1:${API_PORT:-8080}:8080"   # gọi thẳng API (bỏ qua gateway) để so độ trễ
-  networks:
-    poc-net:
-      aliases:
-        - data-api
 
 services:
   # ==========================================
@@ -219,6 +202,7 @@ services:
       DAPI_RUNNER_PASSWORD: ${DAPI_RUNNER_PASSWORD:-}
       DAPI_GRANTOR_PASSWORD: ${DAPI_GRANTOR_PASSWORD:-}
       DAPI_PROBE_PASSWORD: ${DAPI_PROBE_PASSWORD:-}
+      DAPI_EXPORTER_PASSWORD: ${DAPI_EXPORTER_PASSWORD:-}   # xuất kết quả: user dapi_exporter + database dapi_tmp
       # Tách đôi (Keycloak trên VPS): host.docker.internal:18180 = ssh -L của scripts/vps.sh tunnel
       JWT_JWKS_URL: ${JWT_JWKS_URL:-http://keycloak:8080/realms/poc/protocol/openid-connect/certs}
       JWT_ISSUER: ${KEYCLOAK_PUBLIC_URL:-http://localhost:8180}/realms/poc
@@ -254,214 +238,8 @@ services:
       poc-net:
         aliases: [redis]
 
-  # ==========================================
-  # 5. API GATEWAY: Kong (DB-less) — auth, rate limit, gzip, timeout 62s
-  # ==========================================
-  gateway:
-    image: kong:${KONG_VERSION:-3.9}
-    container_name: poc-gateway
-    restart: unless-stopped
-    environment:
-      KONG_DATABASE: "off"
-      KONG_DECLARATIVE_CONFIG: /kong/kong.yml
-      KONG_PROXY_LISTEN: 0.0.0.0:8000
-      KONG_ADMIN_LISTEN: 0.0.0.0:8001
-      KONG_PROXY_ACCESS_LOG: /dev/stdout
-      KONG_PROXY_ERROR_LOG: /dev/stderr
-      KONG_ADMIN_ERROR_LOG: /dev/stderr
-      KONG_NGINX_WORKER_PROCESSES: "2"   # mặc định = số CPU (12 worker, ~1.3 GB RAM)
-      # gzip ở gateway (API trả JSON/CSV thô)
-      KONG_NGINX_PROXY_GZIP: "on"
-      KONG_NGINX_PROXY_GZIP_TYPES: "application/json text/csv"
-      KONG_NGINX_PROXY_GZIP_MIN_LENGTH: "1024"
-      KONG_NGINX_PROXY_GZIP_PROXIED: "any"
-      KONG_NGINX_PROXY_GZIP_VARY: "on"
-      # Docker DNS: alias data-api phân giải lại khi container fastapi được tạo lại (đổi IP)
-      KONG_DNS_RESOLVER: 127.0.0.11
-      KONG_DNS_VALID_TTL: "5"
-    volumes:
-      - ./conf/kong/kong.yml:/kong/kong.yml:ro
-    ports:
-      - "127.0.0.1:${GATEWAY_PORT:-9080}:8000"        # client gọi qua đây
-      - "127.0.0.1:${GATEWAY_ADMIN_PORT:-9081}:8001"  # Kong admin API (chỉ đọc cấu hình)
-    healthcheck:
-      test: ["CMD", "kong", "health"]
-      interval: 10s
-      timeout: 5s
-      retries: 10
-    networks:
-      poc-net:
-        aliases: [gateway]
-
-  # ==========================================
-  # 6. DATA API — chọn 1 trong 3 (profile)
-  # ==========================================
-  fastapi:
-    <<: *data-api
-    profiles: ["fastapi"]
-    build: ./fastapi
-    image: poc-data-api/fastapi:local
-    container_name: poc-api-fastapi
-    environment:
-      STARROCKS_HOST: starrocks
-      STARROCKS_PORT: "9030"
-      STARROCKS_USER: api_reader
-      STARROCKS_PASSWORD: ${API_READER_PASSWORD:?Thiếu API_READER_PASSWORD trong .env}
-      STARROCKS_POOL_SIZE: "8"
-      STARROCKS_PREPARED: ${FASTAPI_PREPARED:-true}   # false = bind phía client (để so sánh)
-      STARROCKS_TIMEOUT_MARGIN_SEC: "5"               # query_timeout StarRocks = timeout_sec của API - 5
-      REDIS_URL: redis://redis:6379/0
-      CACHE_ENABLED: ${FASTAPI_CACHE_ENABLED:-true}   # false = tắt cache khi đo tải
-      API_DIR: /app/apis
-      API_RELOAD_INTERVAL_SEC: "5"   # mỗi worker quét apis/ 5s một lần: thêm/sửa/xóa YAML là có hiệu lực, không restart
-    volumes:
-      - ./fastapi/apis:/app/apis:ro   # trên k8s: ConfigMap mount cả thư mục (không dùng subPath)
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-
-  # Trang quản trị: nhập SQL trên web -> phân tích, chạy thử, đăng thành file YAML trong fastapi/apis/.
-  # Service fastapi ở trên tự nạp file mới sau vài giây. Cùng image, chỉ khác lệnh chạy.
-  # Chỉ bind 127.0.0.1, không đi qua gateway, cần đăng nhập (admin / ADMIN_PASSWORD).
-  fastapi-admin:
-    profiles: ["fastapi"]
-    build: ./fastapi
-    image: poc-data-api/fastapi:local
-    container_name: poc-api-admin
-    restart: unless-stopped
-    command: ["uvicorn", "app.admin:app", "--host", "0.0.0.0", "--port", "8090"]
-    depends_on:
-      starrocks-init:
-        condition: service_completed_successfully
-      fastapi:
-        condition: service_started
-    environment:
-      STARROCKS_HOST: starrocks
-      STARROCKS_PORT: "9030"
-      STARROCKS_USER: api_reader          # cùng user chỉ-SELECT với Data API: chạy thử không làm được gì hơn API thật
-      STARROCKS_PASSWORD: ${API_READER_PASSWORD:?Thiếu API_READER_PASSWORD trong .env}
-      STARROCKS_POOL_SIZE: "2"
-      STARROCKS_PREPARED: ${FASTAPI_PREPARED:-true}
-      CACHE_ENABLED: "false"
-      API_STARTUP_LOAD: "false"
-      API_DIR: /app/apis
-      DRAFT_DIR: /app/drafts
-      HISTORY_DIR: /app/apis-history
-      DATA_API_URL: http://data-api:8080  # đọc /_apis để biết API đã lên sóng chưa
-      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Thiếu ADMIN_PASSWORD trong .env}
-    volumes:
-      - ./fastapi/apis:/app/apis                    # ghi được: đây là nơi duy nhất sửa bộ API
-      - ./fastapi/drafts:/app/drafts
-      - ./fastapi/apis-history:/app/apis-history    # bản trước mỗi lần đăng/gỡ
-    ports:
-      - "127.0.0.1:${API_ADMIN_PORT:-8090}:8090"    # UI: http://localhost:8090/
-    networks:
-      - poc-net
-    healthcheck:
-      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8090), 3)"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-
-  # ==========================================
-  # 7. METADATA: OpenMetadata (profile openmetadata)
-  # ==========================================
-  om-mysql:
-    profiles: ["openmetadata"]
-    image: docker.getcollate.io/openmetadata/db:${OM_VERSION:-2.0.2}
-    container_name: poc-om-mysql
-    restart: unless-stopped
-    command: "--sort_buffer_size=10M"
-    environment:
-      MYSQL_ROOT_PASSWORD: ${OM_MYSQL_ROOT_PASSWORD:?Thiếu OM_MYSQL_ROOT_PASSWORD trong .env}
-    volumes:
-      - om_mysql_data:/var/lib/mysql
-    healthcheck:
-      test: ["CMD-SHELL", "mysql --user=root --password=$$MYSQL_ROOT_PASSWORD --silent --execute 'use openmetadata_db'"]
-      interval: 15s
-      timeout: 10s
-      retries: 20
-    networks:
-      poc-net:
-        aliases: [om-mysql]
-
-  om-elasticsearch:
-    profiles: ["openmetadata"]
-    image: docker.elastic.co/elasticsearch/elasticsearch:${OM_ES_VERSION:-9.3.0}
-    container_name: poc-om-elasticsearch
-    restart: unless-stopped
-    environment:
-      discovery.type: single-node
-      xpack.security.enabled: "false"
-      cluster.routing.allocation.disk.threshold_enabled: "false"
-      ES_JAVA_OPTS: "-Xms768m -Xmx768m"
-    volumes:
-      - om_es_data:/usr/share/elasticsearch/data
-    healthcheck:
-      test: ["CMD-SHELL", "curl -s http://localhost:9200/_cluster/health?pretty | grep -q '\"status\" : \"\\(green\\|yellow\\)\"'"]
-      interval: 15s
-      timeout: 10s
-      retries: 20
-    networks:
-      poc-net:
-        aliases: [om-elasticsearch]
-
-  om-migrate:
-    profiles: ["openmetadata"]
-    image: docker.getcollate.io/openmetadata/server:${OM_VERSION:-2.0.2}
-    container_name: poc-om-migrate
-    restart: "no"
-    command: "./bootstrap/openmetadata-ops.sh migrate"
-    environment: &om-env
-      DB_DRIVER_CLASS: com.mysql.cj.jdbc.Driver
-      DB_SCHEME: mysql
-      DB_HOST: om-mysql
-      DB_PORT: "3306"
-      OM_DATABASE: openmetadata_db
-      DB_USER: openmetadata_user
-      DB_USER_PASSWORD: openmetadata_password   # tạo sẵn trong image openmetadata/db
-      DB_PARAMS: "allowPublicKeyRetrieval=true&useSSL=false&serverTimezone=UTC"
-      SEARCH_TYPE: elasticsearch
-      ELASTICSEARCH_HOST: om-elasticsearch
-      ELASTICSEARCH_PORT: "9200"
-      ELASTICSEARCH_SCHEME: http
-      # Không dựng Airflow ingestion (tốn RAM); ingestion chạy bằng CLI qua service om-ingest
-      PIPELINE_SERVICE_CLIENT_ENABLED: "false"
-      OPENMETADATA_HEAP_OPTS: "-Xmx1G -Xms1G"
-    depends_on:
-      om-mysql:
-        condition: service_healthy
-      om-elasticsearch:
-        condition: service_healthy
-    networks:
-      - poc-net
-
-  om-server:
-    profiles: ["openmetadata"]
-    image: docker.getcollate.io/openmetadata/server:${OM_VERSION:-2.0.2}
-    container_name: poc-om-server
-    restart: unless-stopped
-    environment: *om-env
-    depends_on:
-      om-migrate:
-        condition: service_completed_successfully
-    ports:
-      - "127.0.0.1:${OM_PORT:-8595}:8585"   # 8595 để không đụng OM khác đang dùng 8585
-    healthcheck:
-      test: ["CMD-SHELL", "wget -q --spider http://localhost:8586/healthcheck || curl -sf http://localhost:8586/healthcheck"]
-      interval: 15s
-      timeout: 10s
-      retries: 20
-      start_period: 60s
-    networks:
-      poc-net:
-        aliases: [om-server]
-
-  # Ingestion REST (OpenAPI của data-api) bằng CLI: docker compose run --rm om-ingest
-  # OM_SERVER_URL: OM của stack này (http://om-server:8585/api) hoặc OM có sẵn trên máy
-  # (http://host.docker.internal:8585/api).
+  # Ingestion vào OpenMetadata có sẵn trên máy (http://host.docker.internal:8585/api) bằng CLI:
+  #   docker compose run --rm om-ingest       (REST: cần OM_OPENAPI_URL trỏ tới một file OpenAPI)
   om-ingest:
     profiles: ["om-ingest"]
     image: docker.getcollate.io/openmetadata/ingestion:${OM_VERSION:-2.0.2}
@@ -469,9 +247,9 @@ services:
     restart: "no"
     entrypoint: ["metadata", "ingest", "-c", "/config/rest-ingestion.yaml"]
     environment:
-      OM_SERVER_URL: ${OM_SERVER_URL:-http://om-server:8585/api}
+      OM_SERVER_URL: ${OM_SERVER_URL:-http://host.docker.internal:8585/api}
       OM_JWT_TOKEN: ${OM_JWT_TOKEN:-}
-      OM_OPENAPI_URL: ${OM_OPENAPI_URL:-http://data-api:8080/openapi.json}
+      OM_OPENAPI_URL: ${OM_OPENAPI_URL:-}
       OM_SERVICE_NAME: ${OM_SERVICE_NAME:-lakehouse_data_api}
       OM_READER_PASSWORD: ${OM_READER_PASSWORD:-}      # cho starrocks-ingestion.yaml
     extra_hosts:
@@ -679,6 +457,13 @@ services:
       POLICY_REDIS_URL: redis://dapi-redis:6379/0     # dapi:client:<client_id> -> người dùng + API được duyệt (IP, rpm)
       DAPI_PUBLIC_API_URL: ${DAPI_PUBLIC_API_URL:-https://netserve:9443}
       TRUSTED_PROXY_HOSTS: netserve              # chỉ tin X-Real-IP do netserve ghi
+      # ?disposition=export: ghi job vào dapi-redis (POLICY_REDIS_URL), dapi-export-worker chạy; file tải qua
+      # /jobs/<id>/files/<n> (pod đọc MinIO và stream lại, người dùng không cần quyền gì trên MinIO)
+      EXPORT_ENABLED: "true"
+      EXPORT_S3_ENDPOINT: http://minio:9000
+      EXPORT_S3_BUCKET: dapi-results
+      EXPORT_S3_ACCESS_KEY: dapi-export
+      EXPORT_S3_SECRET_KEY: ${DAPI_S3_SECRET_KEY:?Thiếu DAPI_S3_SECRET_KEY trong .env}
     volumes:
       - ./fastapi/dapi-apis:/app/apis:ro          # portal là nơi duy nhất ghi
       - ./tls/ca.crt:/ca/ca.crt:ro
@@ -742,6 +527,12 @@ services:
       KEYCLOAK_REALM: poc
       DAPI_PORTAL_CLIENT_SECRET: ${DAPI_PORTAL_CLIENT_SECRET:?Thiếu DAPI_PORTAL_CLIENT_SECRET trong .env}
       DAPI_CONTROL_CLIENT_SECRET: ${DAPI_CONTROL_CLIENT_SECRET:?Thiếu DAPI_CONTROL_CLIENT_SECRET trong .env}
+      # SSA › My Exports: tạo job export bằng phiên đăng nhập, tải file (chung hàng đợi với Data API)
+      EXPORT_ENABLED: "true"
+      EXPORT_S3_ENDPOINT: http://minio:9000
+      EXPORT_S3_BUCKET: dapi-results
+      EXPORT_S3_ACCESS_KEY: dapi-export
+      EXPORT_S3_SECRET_KEY: ${DAPI_S3_SECRET_KEY:?Thiếu DAPI_S3_SECRET_KEY trong .env}
     volumes:
       - ./fastapi/dapi-apis:/app/apis             # ghi được: bộ API đang phục vụ
       - ./fastapi/dapi-apis-history:/app/apis-history
@@ -754,6 +545,100 @@ services:
       timeout: 5s
       retries: 10
       start_period: 20s
+    networks:
+      - poc-net
+
+  # Xuất kết quả (?disposition=export). Lấy job từ dapi-redis; mỗi job:
+  #   1. dapi_runner + EXECUTE AS <người gọi>: CREATE TABLE dapi_tmp.`<người gọi>@<api>@<job>` AS <SQL của API>
+  #      (Ranger lọc dòng/che cột theo người gọi như khi gọi API bình thường)
+  #   2. dapi_exporter: INSERT INTO FILES (s3://dapi-results/<job>/) SELECT * FROM bảng tạm, rồi DROP bảng
+  # Không nhận request HTTP. Số job chạy cùng lúc của cả cụm = số bản × EXPORT_WORKER_CONCURRENCY (bench, E6).
+  dapi-export-worker:
+    profiles: ["dapi"]
+    build: ./fastapi
+    image: poc-data-api/fastapi:local
+    container_name: poc-dapi-export-worker
+    restart: unless-stopped
+    command: ["python", "-m", "app.export_worker"]
+    depends_on:
+      starrocks-init:
+        condition: service_completed_successfully
+      dapi-redis:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      STARROCKS_HOST: starrocks
+      STARROCKS_PORT: "9030"
+      STARROCKS_SSL_CA: /ca/ca.crt
+      STARROCKS_USER: dapi_runner
+      STARROCKS_PASSWORD: ${DAPI_RUNNER_PASSWORD:?Thiếu DAPI_RUNNER_PASSWORD trong .env}
+      STARROCKS_IMPERSONATE: "true"
+      DAPI_EXPORTER_PASSWORD: ${DAPI_EXPORTER_PASSWORD:?Thiếu DAPI_EXPORTER_PASSWORD trong .env}
+      POLICY_REDIS_URL: redis://dapi-redis:6379/0
+      EXPORT_ENABLED: "true"
+      EXPORT_WORKER_CONCURRENCY: ${DAPI_EXPORT_CONCURRENCY:-4}
+      EXPORT_S3_ENDPOINT: http://minio:9000
+      # Địa chỉ MinIO mà StarRocks thấy. Tách đôi (StarRocks ở máy dev): ssh -L 19900 của scripts/vps.sh tunnel
+      EXPORT_S3_ENDPOINT_FOR_STARROCKS: ${DAPI_S3_ENDPOINT_FOR_STARROCKS:-http://minio:9000}
+      EXPORT_S3_BUCKET: dapi-results
+      EXPORT_S3_ACCESS_KEY: dapi-export
+      EXPORT_S3_SECRET_KEY: ${DAPI_S3_SECRET_KEY:?Thiếu DAPI_S3_SECRET_KEY trong .env}
+      LOG_LEVEL: INFO
+    volumes:
+      - ./tls/ca.crt:/ca/ca.crt:ro
+    networks:
+      - poc-net
+
+  # Kho file kết quả export. minio/minio đã bị gỡ khỏi Docker Hub: dùng bản clone (RELEASE.2025-09-07).
+  # Người dùng không truy cập trực tiếp: tải file qua Data API (/jobs/<id>/files/<n>).
+  minio:
+    profiles: ["dapi"]
+    image: phamducanh2k5/minio:latest
+    container_name: poc-dapi-minio
+    restart: unless-stopped
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: minio-admin
+      MINIO_ROOT_PASSWORD: ${DAPI_MINIO_ROOT_PASSWORD:?Thiếu DAPI_MINIO_ROOT_PASSWORD trong .env}
+    volumes:
+      - dapi_minio:/data
+    ports:
+      # Chỉ loopback: StarRocks (máy dev) ghi file qua ssh -L của scripts/vps.sh tunnel
+      - "127.0.0.1:${DAPI_MINIO_PORT:-19900}:9000"
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    networks:
+      - poc-net
+
+  # Một lần (chạy lại được): bucket dapi-results, luật xóa file sau 1 ngày, user dapi-export chỉ đọc/ghi bucket đó
+  # (DAPI và StarRocks dùng user này, không dùng tài khoản root của MinIO).
+  minio-init:
+    profiles: ["dapi"]
+    image: phamducanh2k5/minio-mc:latest
+    container_name: poc-dapi-minio-init
+    restart: "no"
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_PASSWORD: ${DAPI_MINIO_ROOT_PASSWORD:?Thiếu DAPI_MINIO_ROOT_PASSWORD trong .env}
+      S3_SECRET: ${DAPI_S3_SECRET_KEY:?Thiếu DAPI_S3_SECRET_KEY trong .env}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        until mc alias set m http://minio:9000 minio-admin "$$MINIO_ROOT_PASSWORD" >/dev/null 2>&1; do sleep 1; done
+        mc mb --ignore-existing m/dapi-results
+        case "$$(mc ilm rule ls m/dapi-results 2>&1)" in *Expiration*) ;; *) mc ilm rule add --expire-days 1 m/dapi-results ;; esac
+        printf '%s' '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","s3:PutObject","s3:DeleteObject","s3:AbortMultipartUpload","s3:ListMultipartUploadParts"],"Resource":["arn:aws:s3:::dapi-results/*"]},{"Effect":"Allow","Action":["s3:ListBucket","s3:GetBucketLocation","s3:ListBucketMultipartUploads"],"Resource":["arn:aws:s3:::dapi-results"]}]}' > /tmp/dapi-export.json
+        mc admin policy create m dapi-export /tmp/dapi-export.json >/dev/null
+        mc admin user add m dapi-export "$$S3_SECRET" >/dev/null
+        mc admin policy attach m dapi-export --user dapi-export >/dev/null 2>&1 || true
+        echo "[minio-init] bucket dapi-results (xóa file sau 1 ngày), user dapi-export"
     networks:
       - poc-net
 
@@ -846,59 +731,6 @@ services:
         aliases: [netserve]
 
   # ==========================================
-  # DAB — Data API builder (profile dab), thử lại 11/12/2026 với DAB 2.1.7.
-  # DAB nói chuyện với StarRocks qua nhánh MySQL, nhưng SQL nó sinh dùng JSON_ARRAYAGG và JSON_OBJECT với cột date,
-  # StarRocks không chạy được. dab-sqlrewrite (ProxySQL) đứng giữa, viết lại hai hàm đó (xem dab/proxysql.cnf.tpl).
-  # Entity = view trong api_views; định nghĩa ở dab/dab-config.json (DAB tự nạp lại khi file đổi).
-  # ==========================================
-  dab-sqlrewrite:
-    profiles: ["dab"]
-    image: proxysql/proxysql:${PROXYSQL_VERSION:-2.7.3}
-    container_name: poc-dab-sqlrewrite
-    restart: unless-stopped
-    depends_on:
-      starrocks-init:
-        condition: service_completed_successfully
-    environment:
-      API_READER_PASSWORD: ${API_READER_PASSWORD:?Thiếu API_READER_PASSWORD trong .env}
-    # Mật khẩu chỉ nằm trong biến môi trường; file cnf thật sinh ra lúc khởi động, --initial để bỏ qua sqlite cũ
-    entrypoint:
-      - sh
-      - -c
-      - >-
-        awk '{ p = ENVIRON["API_READER_PASSWORD"]; i = index($$0, "__API_READER_PASSWORD__"); if (i) $$0 = substr($$0, 1, i-1) p substr($$0, i+23); print }'
-        /tpl/proxysql.cnf.tpl > /etc/proxysql.cnf
-        && exec proxysql -f --initial --no-version-check -c /etc/proxysql.cnf
-    volumes:
-      - ./dab/proxysql.cnf.tpl:/tpl/proxysql.cnf.tpl:ro
-    healthcheck:
-      # Đi hết đường client -> ProxySQL -> StarRocks bằng đúng user của DAB
-      test: ["CMD-SHELL", "MYSQL_PWD=\"$$API_READER_PASSWORD\" mysql -h127.0.0.1 -P6033 -uapi_reader --default-character-set=utf8mb4 -e 'SELECT 1' >/dev/null"]
-      interval: 10s
-      timeout: 3s
-      retries: 10
-    networks:
-      - poc-net
-
-  dab:
-    profiles: ["dab"]
-    image: mcr.microsoft.com/azure-databases/data-api-builder:${DAB_VERSION:-2.1.7}
-    container_name: poc-dab
-    restart: unless-stopped
-    depends_on:
-      dab-sqlrewrite:
-        condition: service_healthy
-    environment:
-      # SslMode=None: ProxySQL và StarRocks đều không bật TLS trong mạng nội bộ của PoC
-      DAB_CONNECTION_STRING: "Server=dab-sqlrewrite;Port=6033;Database=api_views;Uid=api_reader;Pwd=${API_READER_PASSWORD:?Thiếu API_READER_PASSWORD trong .env};SslMode=None;Pooling=true;MaximumPoolSize=16"
-    volumes:
-      - ./dab/dab-config.json:/App/dab-config.json:ro
-    ports:
-      - "127.0.0.1:${DAB_PORT:-5000}:5000"     # REST /api/*, GraphQL /graphql, OpenAPI /api/openapi, Swagger /swagger
-    networks:
-      - poc-net
-
-  # ==========================================
   # 9b. APACHE RANGER (profile ranger): mọi quyền đọc trên StarRocks là policy Ranger
   # ==========================================
   # FE StarRocks (access_control=ranger) tải policy của dịch vụ "starrocks" từ ranger-admin, nhóm của user lấy từ
@@ -979,20 +811,3 @@ services:
     networks:
       - poc-net
 
-  # ==========================================
-  # 10. LOAD TEST: k6 (profile loadtest) — docker compose run --rm k6 run /scripts/api1.js
-  # ==========================================
-  k6:
-    profiles: ["loadtest"]
-    image: grafana/k6:${K6_VERSION:-0.55.0}
-    container_name: poc-k6
-    restart: "no"
-    environment:
-      GATEWAY_URL: http://gateway:8000
-      DIRECT_URL: http://data-api:8080
-      DAB_URL: http://dab:5000           # VIA=dab (cần profile dab đang chạy)
-      API_KEY: loadtest-local-key
-    volumes:
-      - ./loadtest:/scripts:ro
-    networks:
-      - poc-net

@@ -6,11 +6,12 @@
 #   sh scripts/vps.sh env                  đẩy .env (bỏ VPS_*, thêm giá trị riêng của VPS ở cuối)
 #   sh scripts/vps.sh compose <tham số>    docker compose trên VPS, vd: compose --profile dapi ps
 #   sh scripts/vps.sh up                   bật phần chạy trên VPS (Keycloak, LDAP, netserve, DAPI, relay StarRocks)
-#   sh scripts/vps.sh redeploy             sync + build lại + tạo lại dapi-api, dapi-portal (thay scripts/dapi_redeploy.sh)
+#   sh scripts/vps.sh redeploy             sync + build lại + tạo lại dapi-api, dapi-portal, dapi-export-worker
 #   & 'D:\apps\Git\bin\sh.exe' scripts/vps.sh tunnel               tunnel hai chiều, phải mở thì stack mới chạy:
 #   -------------------------                                         -L 8095 portal, 8443 Keycloak (https://netserve:8443), 9443 Data API,
 #                                               18180 Keycloak nội bộ (StarRocks máy này lấy JWKS),
-#                                               6080 Ranger Admin (FE tải policy), 1389 LDAP (group provider của FE)
+#                                               6080 Ranger Admin (FE tải policy), 1389 LDAP (group provider của FE),
+#                                               19900 MinIO (BE ghi file kết quả export)
 #                                            -R 19030 trên VPS -> StarRocks máy này :9030 (DAPI trên VPS truy vấn)
 #                                          (máy này cần dòng "127.0.0.1 netserve" trong hosts, như trước)
 #
@@ -32,9 +33,10 @@ TARGET="$VPS_USER@$VPS_IP"
 
 # Giá trị riêng của VPS, ghi đè .env của máy này
 VPS_ENV_OVERRIDES='COMPOSE_FILE=docker-compose.yml:docker-compose.vps.yml
-COMPOSE_PROFILES=sso,netserve,dapi,ranger'
+COMPOSE_PROFILES=sso,netserve,dapi,ranger
+DAPI_S3_ENDPOINT_FOR_STARROCKS=http://host.docker.internal:19900'
 # Dịch vụ chạy trên VPS, theo thứ tự (--no-deps: không kéo theo starrocks/starrocks-init của máy dev)
-VPS_SERVICES='sr-relay openldap keycloak-db keycloak pki-init netserve redis ranger-db ranger-admin dapi-db dapi-redis dapi-api dapi-portal'
+VPS_SERVICES='sr-relay openldap keycloak-db keycloak pki-init netserve redis ranger-db ranger-admin dapi-db dapi-redis minio minio-init dapi-api dapi-portal dapi-export-worker'
 
 sync_code() {
   excl="--exclude=./.git --exclude=./.env --exclude=./.backup --exclude=./reports --exclude=*/__pycache__"
@@ -56,9 +58,9 @@ case "${1:-}" in
   compose) shift; $SSH "$TARGET" "cd $DIR && docker compose $*" ;;
   redeploy) sync_code; $SSH "$TARGET" "cd $DIR && sh scripts/dapi_redeploy.sh" ;;
   tunnel)
-    echo "[vps] tunnel: -L 8095 portal, 8443 Keycloak, 9443 Data API, 18180 Keycloak nội bộ, 6080 Ranger, 1389 LDAP; -R VPS:19030 -> StarRocks :9030"
+    echo "[vps] tunnel: -L 8095 portal, 8443 Keycloak, 9443 Data API, 18180 Keycloak nội bộ, 6080 Ranger, 1389 LDAP, 19900 MinIO; -R VPS:19030 -> StarRocks :9030"
     exec $SSH -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
-      -L 8095:127.0.0.1:8095 -L 8443:127.0.0.1:8443 -L 9443:127.0.0.1:9443 -L 18180:127.0.0.1:8180 -L 6080:127.0.0.1:6080 -L 1389:127.0.0.1:1389 \
+      -L 8095:127.0.0.1:8095 -L 8443:127.0.0.1:8443 -L 9443:127.0.0.1:9443 -L 18180:127.0.0.1:8180 -L 6080:127.0.0.1:6080 -L 1389:127.0.0.1:1389 -L 19900:127.0.0.1:19900 \
       -R 127.0.0.1:19030:127.0.0.1:9030 "$TARGET" ;;
   ssh) shift; if [ $# -gt 0 ]; then $SSH "$TARGET" "cd $DIR && $*"; else exec $SSH -t "$TARGET" "cd $DIR && exec \$SHELL -l"; fi ;;
   *) sed -n '2,24p' "$0"; exit 1 ;;

@@ -1,0 +1,4 @@
+{"exp": "e6d", "parallel": 1, "file_mb": 97, "agg_mb_s": 139, "each_s_p50": 0.7, "each_s_max": 0.7, "pod_mem_peak_mib": 67, "failed": 0}
+{"exp": "e6d", "parallel": 4, "file_mb": 97, "agg_mb_s": 42, "each_s_p50": 9.2, "each_s_max": 9.22, "pod_mem_peak_mib": 121, "failed": 0}
+{"exp": "e6d", "parallel": 8, "file_mb": 97, "agg_mb_s": 164, "each_s_p50": 4.73, "each_s_max": 4.73, "pod_mem_peak_mib": 178, "failed": 0}
+{"exp": "e6d", "parallel": 16, "file_mb": 97, "agg_mb_s": 61, "each_s_p50": 25.25, "each_s_max": 25.31, "pod_mem_peak_mib": 325, "failed": 0}

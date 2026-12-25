@@ -1,0 +1,8 @@
+{"exp": "e6d", "parallel": 1, "file_mb": 97, "agg_mb_s": 145, "each_s_p50": 0.67, "each_s_max": 0.67, "pod_mem_peak_mib": 66, "failed": 0}
+{"exp": "e6d", "parallel": 4, "file_mb": 97, "agg_mb_s": 189, "each_s_p50": 2.06, "each_s_max": 2.06, "pod_mem_peak_mib": 93, "failed": 0}
+{"exp": "e6d", "parallel": 8, "file_mb": 97, "agg_mb_s": 180, "each_s_p50": 4.31, "each_s_max": 4.31, "pod_mem_peak_mib": 185, "failed": 0}
+{"exp": "e6d", "parallel": 16, "file_mb": 97, "agg_mb_s": 154, "each_s_p50": 10.08, "each_s_max": 10.09, "pod_mem_peak_mib": 272, "failed": 0}
+{"exp": "e6d", "parallel": 1, "file_mb": 97, "agg_mb_s": 191, "each_s_p50": 0.51, "each_s_max": 0.51, "pod_mem_peak_mib": 66, "failed": 0}
+{"exp": "e6d", "parallel": 4, "file_mb": 97, "agg_mb_s": 202, "each_s_p50": 1.92, "each_s_max": 1.92, "pod_mem_peak_mib": 92, "failed": 0}
+{"exp": "e6d", "parallel": 8, "file_mb": 97, "agg_mb_s": 186, "each_s_p50": 4.18, "each_s_max": 4.18, "pod_mem_peak_mib": 151, "failed": 0}
+{"exp": "e6d", "parallel": 16, "file_mb": 97, "agg_mb_s": 193, "each_s_p50": 8.05, "each_s_max": 8.06, "pod_mem_peak_mib": 266, "failed": 0}

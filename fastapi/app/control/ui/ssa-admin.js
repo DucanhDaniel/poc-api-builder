@@ -217,6 +217,7 @@ async function catalogApiPage(name) {
           a.my_grant ? pill("granted") : a.pending_request ? pill("pending") : null)),
       h("div", { class: "row" },
         h("button", { onclick: () => downloadOpenapi(`apis=${encodeURIComponent(name)}`, `${name}-openapi.json`) }, icon("download"), "OpenAPI"),
+        a.my_grant && a.export ? h("button", { onclick: () => newExport(a.name) }, icon("download"), "Export results") : null,
         !a.my_grant && !a.pending_request ? h("button", { class: "primary", onclick: () => requestAccess([a]) }, icon("key"), "Request access") : null)),
     accessBox,
     a.description ? h("section", { class: "card pad" }, h("h2", {}, "Description"), h("p", { class: "prose" }, a.description),
@@ -228,6 +229,7 @@ async function catalogApiPage(name) {
           h("p", { class: "hint" }, "Query parameters. ", h("span", { class: "req" }, "*"), " required."),
           grid(paramCols, params, "No parameters"),
           h("h3", {}, "Paging"), grid(paramCols, paging, ""),
+          a.export ? [h("h3", {}, "Large results"), h("p", { class: "hint" }, "Need the whole result? Add disposition=export: it is written to files (Parquet or CSV) that you download, instead of pages of JSON."), grid(paramCols, a.export.params, "")] : null,
           a.rules.length ? [h("h3", {}, "Rules"), h("ul", { class: "rules" }, a.rules.map(r => h("li", {}, r)))] : null),
         h("section", { class: "card pad" }, h("h2", {}, "Response"),
           h("p", { class: "hint" }, "JSON object: ", h("code", {}, "items"), " (rows), ", h("code", {}, "has_more"), ", ", h("code", {}, "next_cursor"), ". Each row has these fields:"),
@@ -240,7 +242,11 @@ async function catalogApiPage(name) {
           h("p", { class: "hint" }, "Use your client ID and secret from ", h("a", { href: "#/my-apis" }, "My API Access"), `. Tokens last a few minutes; request a new one when it expires. CA certificate: `,
             h("a", { href: a.ca_url, target: "_blank", rel: "noopener" }, "ca.crt"), "."),
           h("h3", {}, "2. Call the API"), codeBlock(a.example.curl),
-          h("h3", {}, "Response (illustrative values)"), h("pre", { class: "sql" }, JSON.stringify(a.example.response, null, 2))),
+          h("h3", {}, "Response (illustrative values)"), h("pre", { class: "sql" }, JSON.stringify(a.example.response, null, 2)),
+          a.export ? [h("h3", {}, "3. Large results: export to files"), codeBlock(a.export.curl),
+            h("p", { class: "hint" }, `The answer is a job. 200 with the files if it finished within wait_timeout, otherwise 202: poll status_url, then download each file. Files are kept ${a.export.ttl_hours} h; at most ${a.export.max_active} exports of yours run at a time.`),
+            codeBlock(a.export.poll), codeBlock(a.export.download),
+            a.export.cancel ? [h("p", { class: "hint" }, "Changed your mind? Cancel a queued or running export: it stops at once and leaves no files."), codeBlock(a.export.cancel)] : null] : null),
         h("section", { class: "card pad" }, h("h2", {}, "Limits"),
           h("dl", { class: "kv" },
             h("dt", {}, "Rows per call"), h("dd", {}, `${fmtN(a.limits.default_limit)} by default, at most ${fmtN(a.limits.max_limit)}`),
@@ -637,11 +643,12 @@ async function refreshRequestCount() {
     b.textContent = d.pending; b.hidden = !d.pending;
   } catch { /* chỉ là số đếm */ }
 }
-// #/catalog[/<API>] · #/my-apis · #/admin/requests[/<id>] · #/admin/api-access[/<user>] · #/apis[/<API>] · còn lại là SQL Editor
+// #/catalog[/<API>] · #/my-apis · #/my-exports · #/admin/requests[/<id>] · #/admin/api-access[/<user>] · #/apis[/<API>] · còn lại là SQL Editor
 const ROUTES = [
   { re: /^#\/catalog(?:\/([a-z][a-z0-9_]*))?$/, page: "catalog", ok: () => can("catalog.read"),
     crumb: (k) => ["Data APIs", "API Catalog", ...(k ? [k] : [])], view: (k) => k ? catalogApiPage(k) : catalogPage() },
   { re: /^#\/my-apis$/, page: "my-apis", ok: () => can("client.self"), crumb: () => ["Data APIs", "My API Access"], view: () => myApisPage() },
+  { re: /^#\/my-exports$/, page: "my-exports", ok: () => can("client.self") && ME.export_enabled, crumb: () => ["Data APIs", "My Exports"], view: () => myExportsPage() },
   { re: /^#\/admin\/requests(?:\/(\d+))?$/, page: "requests", ok: () => can("request.review"),
     crumb: (k) => ["Admin", "API Requests", ...(k ? [`#${k}`] : [])], view: (k) => k ? requestReviewPage(k) : requestsPage() },
   { re: /^#\/admin\/api-access(?:\/([A-Za-z0-9][A-Za-z0-9_.-]*))?$/, page: "api-access", ok: () => can("grant.manage"),

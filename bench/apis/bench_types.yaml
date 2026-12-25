@@ -1,0 +1,31 @@
+# Benchmark: các kiểu khó, để so output trước/sau khi đổi cách dựng response (bench/golden.py)
+name: bench_types
+path: /v1/bench/types
+group: bench
+owner: bench
+summary: Benchmark, các kiểu dữ liệu khó
+timeout_sec: 30
+default_limit: 100
+max_limit: 100
+cache_ttl_sec: 0
+pagination:
+  key: id
+  initial: 0
+response:
+  id: int
+  dec: decimal
+  dec_f: float
+  b: bool
+  ti: int
+  li: int
+  f: float
+  fl: float
+  s: str
+  d: date
+  t: datetime
+  vb: str
+sql: |
+  SELECT id, dec, dec_f, b, ti, li, f, fl, s, d, t, vb
+  FROM default_catalog.bench.types
+  WHERE id > :_after
+  ORDER BY id

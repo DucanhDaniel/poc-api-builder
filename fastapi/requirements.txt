@@ -10,7 +10,7 @@ redis==5.2.1
 PyJWT[crypto]==2.10.1
 httpx==0.28.1
 psycopg[binary,pool]==3.2.13
-# Tách bảng/view mà SQL của API đọc (cấp quyền đúng các đối tượng đó cho role dap_api_*)
+# Phân tích SQL: bảng/view mà API đọc, tham số, gợi ý khóa phân trang, mục "How it works"
 sqlglot==30.21.0
 # Profile ranger: đồng bộ user/nhóm LDAP sang Ranger (thay ranger-usersync ở PoC)
 ldap3==2.9.1

@@ -39,6 +39,14 @@ if [ -n "${DAPI_RUNNER_PASSWORD:-}" ]; then
   fi
 fi
 
+if [ -n "${DAPI_EXPORTER_PASSWORD:-}" ]; then
+  # Xuất kết quả (?disposition=export, fastapi/app/export_worker.py): người gọi CTAS vào dapi_tmp.`<user>@<api>@<job>`,
+  # dapi_exporter ghi bảng đó ra S3 rồi xóa. Quyền: ranger/baseline-policies.json (policy "nen: dapi_tmp ...").
+  echo "[init] xuất kết quả: database dapi_tmp, user dapi_exporter"
+  $MYSQL -e "CREATE DATABASE IF NOT EXISTS dapi_tmp"
+  $MYSQL -e "CREATE USER IF NOT EXISTS 'dapi_exporter'@'%' IDENTIFIED BY '${DAPI_EXPORTER_PASSWORD}'; ALTER USER 'dapi_exporter'@'%' IDENTIFIED BY '${DAPI_EXPORTER_PASSWORD}'"
+fi
+
 echo "[init] bảng giả lập cho kịch bản SSA: default_catalog.xmon.sip_ebs_mapping"
 $MYSQL < /init/06-ssa-demo.sql
 if [ "$($MYSQL -N -s -e "SELECT COUNT(*) FROM xmon.sip_ebs_mapping")" = "0" ]; then
@@ -81,9 +89,5 @@ if [ "${STARROCKS_ACCESS_CONTROL:-native}" = "ranger" ] && [ -n "${DAPI_RUNNER_P
   # riêng (OIDC với FreeIPA). FE xét native trước integration; user native cũng xác thực bằng token Keycloak, nhóm vẫn
   # lấy từ group provider. Data API EXECUTE AS các user này (DAPI không tạo user): không được xóa ở đây.
 fi
-
-echo "[init] snapshot hiện tại của cdr_daily (dùng thử tham số snapshot_id):"
-$MYSQL -e "SELECT snapshot_id, committed_at FROM iceberg_catalog.telecom.cdr_daily\$snapshots ORDER BY committed_at DESC LIMIT 3" \
-  || echo "[init] (bảng metadata \$snapshots không khả dụng trên phiên bản này)"
 
 echo "[init] xong"

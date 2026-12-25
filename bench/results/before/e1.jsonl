@@ -1,0 +1,2 @@
+{"api": "narrow", "rows": 100000, "json_bytes": 7228647, "json_gzip": 1912237, "csv_bytes": 4628597, "csv_gzip": 1740284}
+{"api": "wide", "rows": 20000, "json_bytes": 28089273, "json_gzip": 11892312, "csv_bytes": 20929413, "csv_gzip": 10898290}

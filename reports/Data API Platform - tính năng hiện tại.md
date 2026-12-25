@@ -42,7 +42,6 @@ DE / quản trị ──► dap-portal (SSO) ──► Postgres: API + phiên b�
 - Khoảng ngày tối đa (`max_date_range_days`): vượt thì trả 400 kèm hướng dẫn chia nhỏ.
 - Phân trang keyset (`next_cursor`, `has_more`), không dùng OFFSET.
 - Xuất CSV khi gửi `Accept: text/csv`.
-- Time travel Iceberg qua tham số `snapshot_id`.
 - Cache Redis theo từng API (`cache_ttl_sec`), header `X-Cache`.
 - OpenAPI tự sinh, đúng kiểu, đủ mã lỗi 400/401/403/422/429/500/503/504. Mỗi hệ thống nhận bản OpenAPI chỉ gồm các API được cấp.
 - Lỗi luôn cùng một dạng `{"error": {code, message, hint}}`. Chi tiết lỗi SQL chỉ ghi log, không trả ra ngoài.

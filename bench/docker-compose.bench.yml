@@ -1,0 +1,123 @@
+# Runtime benchmark ngưỡng rows/bytes (xem bench/README.md). Tách khỏi stack chính, nối vào mạng của stack
+# (StarRocks local phải đang chạy). Cùng image/code với dapi-api nhưng: bỏ guard (đo đường dữ liệu, không đo xác
+# thực), tắt cache, đặt giới hạn RAM/CPU như một pod.
+#
+#   docker build -t poc-data-api/fastapi:bench ./fastapi
+#   docker compose -f bench/docker-compose.bench.yml up -d          # BENCH_MEM / BENCH_CPUS / BENCH_WORKERS để đổi
+#   python bench/run.py e1 e2 e3 e4
+name: poc-bench
+
+services:
+  dapi-bench:
+    image: poc-data-api/fastapi:bench
+    container_name: poc-dapi-bench
+    restart: "no"                       # bị OOM thì dừng hẳn, để bench thấy và ghi lại
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080", "--workers", "${BENCH_WORKERS:-1}"]
+    mem_limit: ${BENCH_MEM:-1g}         # giả định limit của pod prod; đổi khi có số thật
+    memswap_limit: ${BENCH_MEM:-1g}     # không cho swap: vượt RAM là OOM như trên k8s
+    cpus: ${BENCH_CPUS:-1}
+    environment:
+      STARROCKS_HOST: starrocks
+      STARROCKS_PORT: "9030"
+      STARROCKS_USER: root              # chỉ ở bench local: bảng bench.* không có policy Ranger cho user khác
+      STARROCKS_PASSWORD: ""
+      STARROCKS_POOL_SIZE: "8"
+      STARROCKS_PREPARED: ${BENCH_PREPARED:-true}   # true như dapi-api; false = giao thức text (để so sánh)
+      STARROCKS_TIMEOUT_MARGIN_SEC: "5"
+      CACHE_ENABLED: "false"
+      API_DIR: /app/apis
+      API_RELOAD_INTERVAL_SEC: "60"
+      API_RELOAD_PROBE: "false"
+      BENCH_METRICS: "true"
+      # Ngân sách response (main.py, plan_page). BENCH_BUDGET_MB=0 BENCH_PAGE_CAP_MB=0 = tắt, như trước khi có
+      RESPONSE_BUDGET_MB: ${BENCH_BUDGET_MB:-130}
+      RESPONSE_PAGE_CAP_MB: ${BENCH_PAGE_CAP_MB:-25}
+      LOG_LEVEL: WARNING
+      # ?disposition=export (profile export: cần minio + bench-redis + export-worker). Tắt thì tham số không có.
+      EXPORT_ENABLED: ${BENCH_EXPORT:-false}
+      <<: &bench-export
+        EXPORT_REDIS_URL: redis://poc-bench-redis:6379/0
+        EXPORT_S3_ENDPOINT: http://poc-bench-minio:9000
+        EXPORT_S3_ACCESS_KEY: benchadmin
+        EXPORT_S3_SECRET_KEY: benchadmin-secret
+        EXPORT_MAX_ACTIVE_PER_USER: "1000"   # bench không xác thực: mọi job cùng một "người gọi"
+        EXPORT_MAX_QUEUE: "2000"
+    ports:
+      - "127.0.0.1:18080:8080"
+    volumes:
+      - ../fastapi/app:/app/app:ro      # code hiện tại, không phải build lại sau mỗi lần sửa
+      - ./apis:/app/apis:ro
+    networks: [poc]
+
+  # Hàng đợi job export (Redis riêng của bench, không đụng dapi-redis)
+  bench-redis:
+    image: redis:7.4-alpine
+    container_name: poc-bench-redis
+    restart: "no"
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    networks: [poc]
+    profiles: [export]
+
+  # Worker export như dapi-export-worker nhưng chạy bằng root (bảng bench.* không có policy Ranger cho user khác):
+  # đo chi phí CTAS + INSERT INTO FILES, không đo kiểm quyền. EXPORT_WORKER_CONCURRENCY = số job chạy cùng lúc.
+  export-worker:
+    image: poc-data-api/fastapi:bench
+    container_name: poc-bench-export-worker
+    restart: "no"
+    command: ["python", "-m", "app.export_worker"]
+    depends_on: [bench-redis, minio-init]
+    environment:
+      <<: *bench-export
+      STARROCKS_HOST: starrocks
+      STARROCKS_PORT: "9030"
+      STARROCKS_USER: root
+      STARROCKS_PASSWORD: ""
+      EXPORT_STARROCKS_USER: root
+      EXPORT_ENABLED: "true"
+      EXPORT_WORKER_CONCURRENCY: ${BENCH_EXPORT_CONCURRENCY:-4}
+      LOG_LEVEL: INFO
+    volumes:
+      - ${BENCH_EXPORT_CODE:-../fastapi/app}:/app/app:ro   # đổi để so worker khác (bench/e7_fair_cancel.py)
+    networks: [poc]
+    profiles: [export]
+
+  # Nơi StarRocks ghi kết quả xuất file (INSERT INTO FILES), cho thử mô hình job kiểu BigQuery (bench/export_probe.py).
+  # Chỉ để bench: tài khoản cố định, không mở ra ngoài máy. Image minio/minio đã bị xóa khỏi Docker Hub (MinIO ngừng
+  # bản cộng đồng), dùng bản đã clone về phamducanh2k5/minio (RELEASE.2025-09-07). Dữ liệu trong tmpfs.
+  minio:
+    image: phamducanh2k5/minio:latest
+    container_name: poc-bench-minio
+    restart: "no"
+    command: ["server", "/data", "--console-address", ":9001"]
+    tmpfs:
+      - /data:size=3g
+    environment:
+      MINIO_ROOT_USER: benchadmin
+      MINIO_ROOT_PASSWORD: benchadmin-secret
+    ports:
+      - "127.0.0.1:19000:9000"
+    networks: [poc]
+    profiles: [export]
+
+  # Chạy một lần: tạo bucket và luật tự xóa file sau 1 ngày (như bảng kết quả tạm của BigQuery sống ~24 giờ).
+  minio-init:
+    image: phamducanh2k5/minio-mc:latest
+    container_name: poc-bench-minio-init
+    restart: "no"
+    depends_on: [minio]
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        until mc alias set b http://minio:9000 benchadmin benchadmin-secret >/dev/null 2>&1; do sleep 1; done
+        mc mb --ignore-existing b/dapi-results
+        case "$(mc ilm rule ls b/dapi-results 2>&1)" in
+          *Expiration*) ;;
+          *) mc ilm rule add --expire-days 1 b/dapi-results ;;
+        esac
+    networks: [poc]
+    profiles: [export]
+
+networks:
+  poc:
+    external: true
+    name: poc-data-api-net

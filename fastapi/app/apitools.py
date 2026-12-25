@@ -1,4 +1,4 @@
-"""Công cụ dùng chung cho trang quản trị (app.admin) và control plane (app.control): chuẩn hoá spec từ form,
+"""Công cụ của portal (app.control): chuẩn hoá spec từ form,
 render YAML, kiểm như Data API sẽ kiểm khi nạp, phân tích SQL (tham số + kiểu cột), chạy thử.
 
 Mọi bước kiểm dùng lại đúng code của Data API (ApiSpec, load_apis, probe_sql, execute), nên API tạo từ giao diện
@@ -73,7 +73,7 @@ def clean_spec(raw: dict) -> dict:
         if keys:
             out: dict[str, Any] = {"key": keys[0] if len(keys) == 1 else keys}
             # initial chỉ có nghĩa khi SQL tự lọc :_after; SQL không có :_after thì Data API tự bọc SQL để phân trang
-            if core.KEYSET_PARAM in core.compile_sql(str(raw.get("sql") or ""), True)[1]:
+            if core.KEYSET_PARAM in core.compile_sql(str(raw.get("sql") or ""))[1]:
                 initial = pag.get("initial")
                 initial = 0 if _empty(initial) else initial
                 if isinstance(initial, str) and initial.lstrip("-").isdigit():
@@ -85,7 +85,7 @@ def clean_spec(raw: dict) -> dict:
     for k in ("timeout_sec", "default_limit", "max_limit", "max_date_range_days", "cache_ttl_sec"):
         if k in spec:
             spec[k] = int(spec[k])
-    spec.pop("resources", None)  # trần tài nguyên theo API đã bỏ (17/12): theo resource group của hệ thống gọi
+    spec.pop("resources", None)  # khóa đã bỏ (17/12), còn trong dữ liệu cũ: bỏ đi để spec qua được bước kiểm
     if "sql" in spec:
         spec["sql"] = "\n".join(line.rstrip() for line in str(spec["sql"]).strip().splitlines()) + "\n"
     return {k: spec[k] for k in FIELD_ORDER if k in spec}
@@ -195,21 +195,65 @@ def analyze_sql(sql: str, param_types: dict[str, str] | None = None, sr=None) ->
     sql = sql.strip()
     if not core._SELECT_RE.match(sql) or ";" in sql:
         return err("sql", "Only a single SELECT or WITH ... SELECT statement is allowed, without ';'")
-    inner = sql.replace(core.SNAPSHOT_PLACEHOLDER, "")
-    names = list(dict.fromkeys(core.compile_sql(inner, True)[1]))
+    inner = sql
+    names = list(dict.fromkeys(core.compile_sql(inner)[1]))
     params = [{"name": n, "type": param_types.get(n) or guess_param_type(n)}
               for n in names if n != core.KEYSET_PARAM]
     # "date:yyyymmdd": cột ngày lưu dạng số -> chạy thử với số 20000101
     bind = {p["name"]: (20000101 if p["type"] == "date:yyyymmdd" else core._PROBE_SAMPLE.get(p["type"], ""))
             for p in params}
     bind[core.KEYSET_PARAM] = 0
-    probe_sql, order = core.compile_sql(f"SELECT * FROM (\n{inner}\n) _probe LIMIT 0", core.USE_PREPARED)
+    probe_sql, order = core.compile_sql(f"SELECT * FROM (\n{inner}\n) _probe LIMIT 0")
     try:
         cols = (sr or core.db).describe(probe_sql, tuple(bind[n] for n in order), 30)
     except core.ApiError as e:
         return err("sql", explain_sql_error(sql, f"{e.__cause__ or e.body.message}", line_offset=1))
+    names_out = [c for c, _ in cols]
     return {"ok": True, "params": params, "columns": [{"name": c, "type": sql_type(t)} for c, t in cols],
-            "uses_keyset": core.KEYSET_PARAM in names, "uses_snapshot": core.SNAPSHOT_PLACEHOLDER in sql}
+            "uses_keyset": core.KEYSET_PARAM in names,
+            "suggested_key": suggest_key(inner, names_out)}
+
+
+def suggest_key(sql: str, columns: list[str]) -> list[str]:
+    """Đề xuất khóa phân trang (mọi API đều phân trang) trong các cột trả về:
+      1. cột tên id hoặc *_id;
+      2. câu ngoài cùng có GROUP BY: các cột GROUP BY (tổ hợp duy nhất theo định nghĩa). Mỗi biểu thức GROUP BY phải
+         ứng với một cột trả về: cùng tên, bí danh của đúng biểu thức đó, hoặc số thứ tự (GROUP BY 1, 2);
+      3. câu không đọc bảng nào (một dòng): cột đầu.
+    Không đoán được: [] (người đăng tự chọn). Đề xuất có thể sai (vd id trùng, cột NULL): bước chạy thử cảnh báo."""
+    ids = [c for c in columns if re.search(r"(^id$|_id$)", c, re.I)]
+    if ids:
+        return ids[:1]
+    import sqlglot
+    from sqlglot import exp
+
+    try:
+        tree = sqlglot.parse_one(_mask_for_parse(sql), read="starrocks")
+    except sqlglot.errors.ParseError:
+        return []
+    if not isinstance(tree, exp.Select):   # UNION, ...: không đoán
+        return []
+    by_lower = {c.lower(): c for c in columns}
+    if not (tree.args.get("from") or tree.args.get("from_")):
+        return columns[:1]
+    group = tree.args.get("group")
+    if not group or not group.expressions:
+        return []
+    aliases = {p.this: p.alias for p in tree.expressions if isinstance(p, exp.Alias)}
+    keys: list[str] = []
+    for e in group.expressions:
+        name = None
+        if isinstance(e, exp.Literal) and e.is_int and 1 <= int(e.this) <= len(columns):
+            name = columns[int(e.this) - 1]
+        elif e in aliases and aliases[e].lower() in by_lower:
+            name = by_lower[aliases[e].lower()]
+        elif isinstance(e, exp.Column) and e.name.lower() in by_lower:
+            name = by_lower[e.name.lower()]
+        if name is None:
+            return []
+        if name not in keys:
+            keys.append(name)
+    return keys if len(keys) <= core.MAX_KEYSET_COLUMNS else []
 
 
 async def preview(raw_spec: dict, params: dict[str, Any], sr=None) -> dict:
@@ -370,8 +414,8 @@ def referenced_objects(sql: str) -> list[str]:
     import sqlglot
     from sqlglot import exp
 
-    inner = sql.replace(core.SNAPSHOT_PLACEHOLDER, "")
-    compiled, _ = core.compile_sql(inner, prepared=True)  # :ten -> ? để sqlglot đọc được
+    inner = sql
+    compiled, _ = core.compile_sql(inner)  # :ten -> ? để sqlglot đọc được
     try:
         tree = sqlglot.parse_one(compiled, read="starrocks")
     except sqlglot.errors.ParseError as e:
@@ -400,13 +444,12 @@ _DATETIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2})?$")
 
 
 def _mask_for_parse(sql: str) -> str:
-    """Thay :ten và {snapshot_clause} bằng chuỗi CÙNG ĐỘ DÀI mà sqlglot đọc được, để vị trí ký tự của literal
+    """Thay :ten bằng chuỗi CÙNG ĐỘ DÀI mà sqlglot đọc được, để vị trí ký tự của literal
     khớp đúng với SQL người dùng gửi lên."""
     out = []
     for i, part in enumerate(core._SQL_LITERAL.split(sql)):
         if i % 2 == 0:
             part = core._NAMED_PARAM.sub(lambda m: "p" + "_" * (len(m.group(0)) - 1), part)
-            part = part.replace(core.SNAPSHOT_PLACEHOLDER, " " * len(core.SNAPSHOT_PLACEHOLDER))
         out.append(part)
     return "".join(out)
 
@@ -445,7 +488,7 @@ def suggest_params(sql: str) -> list[dict]:
         return []
     ops = {exp.GTE: "from", exp.GT: "from", exp.LTE: "to", exp.LT: "to", exp.EQ: "", exp.NEQ: ""}
     out: list[dict] = []
-    used: set[str] = set(core.compile_sql(sql, True)[1])
+    used: set[str] = set(core.compile_sql(sql)[1])
     for lit in tree.find_all(exp.Literal):
         meta = lit.meta or {}
         if "start" not in meta or not lit.find_ancestor(exp.Where, exp.Having):

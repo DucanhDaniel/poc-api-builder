@@ -15,6 +15,7 @@ from typing import Any, Optional
 import yaml
 from fastapi import APIRouter, Depends, HTTPException
 
+from app import export as xp
 from app import main as core
 
 from . import db
@@ -150,7 +151,7 @@ def explain(spec: dict) -> Optional[dict]:
 
     sql = spec.get("sql") or ""
     params = list((spec.get("params") or {}))
-    parts = core._SQL_LITERAL.split(sql.replace(core.SNAPSHOT_PLACEHOLDER, ""))
+    parts = core._SQL_LITERAL.split(sql)
     masked = "".join(p if i % 2 else core._NAMED_PARAM.sub(lambda m: _PREFIX + m.group(1), p)
                      for i, p in enumerate(parts))
     try:
@@ -226,10 +227,8 @@ def explain(spec: dict) -> Optional[dict]:
         if o is not None:
             order = [render(x.this) + (" (descending)" if x.args.get("desc") else "") for x in o.expressions]
     joins = sum(1 for _ in tree.find_all(exp.Join))
-    other = [p for p in params if p not in used and p != "snapshot_id"]
+    other = [p for p in params if p not in used]
     notes = []
-    if "snapshot_id" in params:
-        notes.append("`snapshot_id` reads an older Iceberg snapshot of the table (time travel); omit it for the latest data")
     if spec.get("date_range") and spec.get("max_date_range_days"):
         a, b = spec["date_range"]
         notes.append(f"`{a}` to `{b}` may span at most {spec['max_date_range_days']} days")
@@ -287,6 +286,34 @@ def describe(spec: dict, tables: list[dict], test_params: dict) -> dict:
             "response": {"items": [row], "has_more": bool(keys), "next_cursor": "eyJrIjpbLi4uXX0" if keys else None},
         },
         "rules": rules,
+        "export": _export_doc(url) if xp.ENABLED else None,
+    }
+
+
+def _export_doc(url: str) -> dict:
+    """Cách lấy kết quả lớn: disposition=export (job chạy nền, kết quả là file), như Databricks EXTERNAL_LINKS."""
+    sep = "&" if "?" in url else "?"
+    return {
+        "params": [
+            {"name": "disposition", "type": "string", "dapi_type": "str", "default": "inline", "required": False,
+             "description": "inline: rows in the response (pages of at most 25 MB). export: the whole result is "
+                            "written to files; limit and cursor are ignored", "example": "export"},
+            {"name": "format", "type": "string", "dapi_type": "str", "default": "parquet", "required": False,
+             "description": "File format for export: parquet or csv", "example": "parquet"},
+            {"name": "wait_timeout", "type": "integer", "dapi_type": "int", "default": xp.WAIT_DEFAULT_SEC,
+             "required": False, "minimum": 0, "maximum": xp.WAIT_MAX_SEC,
+             "description": "Seconds to wait for the export before answering: 200 with the files if it finished, "
+                            "otherwise 202 with status_url", "example": None},
+        ],
+        "curl": ("curl --cacert ca.crt -H \"Authorization: Bearer $TOKEN\" \\\n  \"" + url + sep
+                 + "disposition=export&format=parquet\""),
+        "poll": ("curl --cacert ca.crt -H \"Authorization: Bearer $TOKEN\" \\\n  \""
+                 + S.PUBLIC_API_URL + "/jobs/$JOB_ID?wait_timeout=30\""),
+        "download": ("curl --cacert ca.crt -H \"Authorization: Bearer $TOKEN\" -OJ \\\n  \""
+                     + S.PUBLIC_API_URL + "/jobs/$JOB_ID/files/0\""),
+        "cancel": ("curl --cacert ca.crt -X POST -H \"Authorization: Bearer $TOKEN\" \\\n  \""
+                   + S.PUBLIC_API_URL + "/jobs/$JOB_ID/cancel\""),
+        "ttl_hours": xp.RESULT_TTL_SEC // 3600, "max_active": xp.MAX_ACTIVE_PER_USER,
     }
 
 

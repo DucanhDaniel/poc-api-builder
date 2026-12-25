@@ -1,0 +1,12 @@
+{"exp": "e6a", "api": "narrow", "n": 1000, "format": "parquet", "mb": 0.0, "e2e_ms": 650, "queue_ms": 374, "ctas_ms": 388, "export_ms": 51, "failed": 0}
+{"exp": "e6a", "api": "narrow", "n": 1000, "format": "csv", "mb": 0.0, "e2e_ms": 635, "queue_ms": 691, "ctas_ms": 324, "export_ms": 55, "failed": 0}
+{"exp": "e6a", "api": "narrow", "n": 100000, "format": "parquet", "mb": 1.8, "e2e_ms": 1197, "queue_ms": 566, "ctas_ms": 431, "export_ms": 222, "failed": 0}
+{"exp": "e6a", "api": "narrow", "n": 100000, "format": "csv", "mb": 4.7, "e2e_ms": 634, "queue_ms": 266, "ctas_ms": 360, "export_ms": 115, "failed": 0}
+{"exp": "e6a", "api": "narrow", "n": 2000000, "format": "parquet", "mb": 18.1, "e2e_ms": 3062, "queue_ms": 790, "ctas_ms": 1849, "export_ms": 884, "failed": 0}
+{"exp": "e6a", "api": "narrow", "n": 2000000, "format": "csv", "mb": 97.1, "e2e_ms": 3042, "queue_ms": 340, "ctas_ms": 1679, "export_ms": 689, "failed": 0}
+{"exp": "e6a", "api": "wide", "n": 1000, "format": "parquet", "mb": 0.5, "e2e_ms": 2041, "queue_ms": 689, "ctas_ms": 1136, "export_ms": 85, "failed": 0}
+{"exp": "e6a", "api": "wide", "n": 1000, "format": "csv", "mb": 1.1, "e2e_ms": 1212, "queue_ms": 354, "ctas_ms": 690, "export_ms": 65, "failed": 0}
+{"exp": "e6a", "api": "wide", "n": 50000, "format": "parquet", "mb": 26.0, "e2e_ms": 5061, "queue_ms": 528, "ctas_ms": 1551, "export_ms": 1186, "failed": 0}
+{"exp": "e6a", "api": "wide", "n": 50000, "format": "csv", "mb": 54.3, "e2e_ms": 2057, "queue_ms": 264, "ctas_ms": 1442, "export_ms": 464, "failed": 0}
+{"exp": "e6a", "api": "wide", "n": 500000, "format": "parquet", "mb": 242.6, "e2e_ms": 17459, "queue_ms": 432, "ctas_ms": 12216, "export_ms": 4162, "failed": 0}
+{"exp": "e6a", "api": "wide", "n": 500000, "format": "csv", "mb": 545.7, "e2e_ms": 10085, "queue_ms": 735, "ctas_ms": 5804, "export_ms": 3970, "failed": 0}

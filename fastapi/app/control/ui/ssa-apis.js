@@ -188,7 +188,7 @@ async function apiPage(name) {
       h("dt", {}, "Rows per call"), h("dd", {}, `${fmtN(spec.default_limit ?? 100)} by default, at most ${fmtN(spec.max_limit ?? 1000)}`),
       h("dt", {}, "Pagination"), h("dd", {}, spec.pagination
         ? h("span", {}, "By ", [].concat(spec.pagination.key).map(k => h("code", {}, k)))
-        : h("span", { class: "hint" }, "None: callers get the first page only. Set a key in the Config tab (pagination.key).")),
+        : h("span", { class: "hint" }, "Missing: this version can no longer be published. Set pagination.key in the Config tab.")),
       spec.max_date_range_days ? [h("dt", {}, "Date range"), h("dd", {}, `At most ${spec.max_date_range_days} days`)] : null),
     h("p", { class: "hint" }, "Each call runs as the calling user (EXECUTE AS), with that user's data access. The request rate is set per user when their request is approved."));
 

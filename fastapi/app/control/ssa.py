@@ -156,7 +156,6 @@ def _execute(sql: str, limit: int, sr) -> dict:
     s, masked = sql[:end].strip(), masked[:end].strip()
     if not core._SELECT_RE.match(s) or ";" in masked:
         raise ValueError("Only a single SELECT or WITH ... SELECT statement can be run here")
-    s = s.replace(core.SNAPSHOT_PLACEHOLDER, "")
     wrap = bool(_HAS_LIMIT.search(masked))
     s = f"SELECT * FROM (\n{s}\n) _ssa LIMIT {limit + 1}" if wrap else f"{s}\nLIMIT {limit + 1}"
     try:

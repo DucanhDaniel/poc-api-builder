@@ -1,0 +1,29 @@
+# Benchmark E6 (xuất file, bench/README.md): chọn số dòng bằng n. 5 cột. max_limit rất cao chỉ để đo, KHÔNG dùng ở môi trường thật.
+name: bench_narrow_n
+path: /v1/bench/narrow-n
+group: bench
+owner: bench
+summary: Benchmark, bảng hẹp 5 cột
+timeout_sec: 300
+default_limit: 1000
+max_limit: 2000000
+cache_ttl_sec: 0
+pagination:
+  key: id
+params:
+  n:
+    type: int
+    required: true
+    ge: 1
+    le: 2000000
+    description: Số dòng (id <= n)
+response:
+  id: int
+  d: date
+  k: int
+  v: float
+  s: str
+sql: |
+  SELECT id, d, k, v, s
+  FROM default_catalog.bench.narrow
+  WHERE id <= :n

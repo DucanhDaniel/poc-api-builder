@@ -1,0 +1,2 @@
+{"exp": "e6c", "k": 4, "jobs": 8, "span_s": 174.8, "gb": 1.36, "e2e_p50": 164062, "e2e_max": 174368, "ctas_p50": 24422, "export_p50": 29238, "failed": 0, "inline_n": 167, "inline_p50": 274, "inline_p95": 3063, "inline_err": 1, "inline_idle_p50": 36, "inline_idle_p95": 47, "errors": []}
+{"exp": "e6c", "k": 8, "jobs": 8, "span_s": 195.2, "gb": 1.36, "e2e_p50": 169771, "e2e_max": 189409, "ctas_p50": 68619, "export_p50": 46481, "failed": 0, "inline_n": 141, "inline_p50": 237, "inline_p95": 4602, "inline_err": 1, "inline_idle_p50": 36, "inline_idle_p95": 47, "errors": []}

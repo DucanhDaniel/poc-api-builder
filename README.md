@@ -1,38 +1,42 @@
-# PoC Data API trên Lakehouse — FastAPI · Data API Platform
+# PoC Data API trên Lakehouse: Data API Platform (DAPI)
 
-Stack đầy đủ theo tài liệu PoC, chạy bằng một `docker compose`. DAB và WSO2 MI đã thử ngày 04/12/2026 và gỡ khỏi stack ngày 08/12/2026. Kết quả so sánh vẫn giữ ở mục [Kết quả chạy thử](#kết-quả-chạy-thử-04122026-docker-desktop-87-gb-ram-12-cpu); mã WSO2 MI không còn trong thư mục này. DAB được cài lại ngày 11/12/2026 (bản 2.1.7, profile `dab`) và lần này chạy được với StarRocks, xem mục [DAB thử lại](#dab-thử-lại-profile-dab-11122026). Fusio (cả bản compose lẫn Helm chart trên minikube) gỡ ngày 16/12/2026; các bảng so sánh với Fusio vẫn giữ làm tài liệu, cùng hai file "So sánh Fusio và Data API Platform (FastAPI).md" và "Fusio Backend API cho data platform.md".
+DAPI biến câu SQL trên StarRocks thành REST API: người dùng SSA soạn SQL, admin đăng thành API, người gọi xin quyền
+qua phiếu yêu cầu, gọi bằng client OAuth2 của chính mình; mọi truy vấn chạy dưới danh tính người gọi (Ranger kiểm
+quyền, lọc dòng, che cột). Chi tiết ở mục [Data API Platform](#data-api-platform-profile-dapi-sản-phẩm-fastapi-thay-fusio).
+
+Lịch sử: WSO2 MI và DAB thử 04/12/2026 (DAB thử lại 11/12), Fusio gỡ 16/12; Kong gateway, Data API đời đầu (profile
+`fastapi` + trang quản trị `fastapi-admin`), OpenMetadata của stack, DAB và k6 gỡ 25/12/2026. Hai mục so sánh cuối
+README ([Đối chứng](#đối-chứng-công-cụ-có-sẵn-cho-nhập-sql-trên-web--api), [Kết quả chạy thử](#kết-quả-chạy-thử-04122026-docker-desktop-87-gb-ram-12-cpu))
+giữ làm căn cứ, cùng hai file "So sánh Fusio và Data API Platform (FastAPI).md" và "Fusio Backend API cho data platform.md".
 
 ```
-client ──► Kong gateway :9080 ──► Data API :8080 (fastapi) ──► StarRocks ──► Iceberg (HMS + HDFS)
-            key-auth, rate limit,        │                                      ▲
-            gzip, timeout 62s            └── Redis (cache)                       └── OpenMetadata :8595 (profile)
+hệ thống khác ──https──► netserve :9443 ──► dapi-api (guard) ──► StarRocks ──► Iceberg (HMS + HDFS)
+                                               │                    ▲
+                                               ├── redis (cache)    └── Ranger (policy)
+                                               └── dapi-redis (chính sách, hạn mức, job export) ◄── dapi-portal :8095
 ```
 
 | Lớp | Service | Ghi chú |
 | --- | --- | --- |
 | Storage | `namenode`, `datanode` | HDFS 3.2.1, UI http://localhost:9870 |
 | Catalog | `postgres-metastore`, `hive-metastore-init`, `hive-metastore` | HMS 3.1.3, schema tạo bởi job init |
-| Query engine | `starrocks`, `starrocks-init` | StarRocks 3.4 allin1; Iceberg external catalog `iceberg_catalog` qua HMS; job init tạo bảng Iceberg + seed + view + user |
-| Cache | `redis` | |
-| Gateway | `gateway` | Kong DB-less, cấu hình ở [conf/kong/kong.yml](conf/kong/kong.yml) |
-| Data API | `fastapi` | profile `fastapi`, alias mạng `data-api:8080`, cổng host 8080 |
-| Tạo API từ SQL | `fastapi-admin` | đi kèm profile `fastapi`: trang quản trị http://localhost:8090/ (admin / `ADMIN_PASSWORD`) |
-| Metadata | `om-mysql`, `om-elasticsearch`, `om-migrate`, `om-server` | profile `openmetadata` (~3 GB RAM) |
-| SSO | `openldap`, `keycloak-db`, `keycloak` | profile `sso` (~770 MB RAM): OpenLDAP 2.6 `127.0.0.1:1389`, Keycloak 26.8 http://localhost:8180/admin/ (admin / `KEYCLOAK_ADMIN_PASSWORD`), realm `poc` |
-| Lối vào HTTPS | `pki-init`, `netserve` | profile `netserve`: nginx kết thúc TLS bằng cert do CA nội bộ của PoC ký; https://netserve:8443 → Keycloak, https://netserve:9443 → Data API Platform |
-| DAB (đối chứng) | `dab-sqlrewrite`, `dab` | profile `dab`: Data API builder 2.1.7, REST http://localhost:5000/api, GraphQL `/graphql`, Swagger `/swagger`; ProxySQL đứng giữa để viết lại SQL cho StarRocks |
-| Công cụ | `k6`, `om-ingest` | profile `loadtest`, `om-ingest`, chạy bằng `docker compose run` |
+| Query engine | `starrocks`, `starrocks-init` | StarRocks 3.5 allin1; Iceberg external catalog `iceberg_catalog` qua HMS; job init tạo bảng Iceberg + seed + view + user |
+| Cache | `redis` | cache kết quả của `dapi-api` (LRU) |
+| SSO | `openldap`, `keycloak-db`, `keycloak` | profile `sso`: OpenLDAP 2.6 `127.0.0.1:1389`, Keycloak 26.8 http://localhost:8180/admin/ (admin / `KEYCLOAK_ADMIN_PASSWORD`), realm `poc` |
+| Lối vào HTTPS | `pki-init`, `netserve` | profile `netserve`: nginx kết thúc TLS bằng cert do CA nội bộ ký; https://netserve:8443 → Keycloak, https://netserve:9443 → DAPI |
+| DAPI | `dapi-api`, `dapi-portal`, `dapi-export-worker`, `dapi-db`, `dapi-redis`, `minio`, `minio-init`, `dapi-keycloak-init`, `dapi-client` | profile `dapi` |
+| Phân quyền | `ranger-db`, `ranger-admin`, `ranger-init` | profile `ranger` |
+| Công cụ | `om-ingest` | profile `om-ingest`, ingest vào OpenMetadata có sẵn trên máy, chạy bằng `docker compose run` |
 
 ## Chạy
 
 ```powershell
-docker compose up -d --build            # hạ tầng + profile trong COMPOSE_PROFILES (.env), mặc định fastapi
+docker compose up -d --build            # hạ tầng + profile trong COMPOSE_PROFILES (.env)
 
 docker compose --profile "*" down       # tắt hết (thêm -v để xóa luôn dữ liệu HDFS/HMS/StarRocks)
 ```
 
 - Lần đầu: HDFS → HMS → StarRocks (~1–2 phút) → `starrocks-init` tạo bảng Iceberg và ghi `SEED_ROWS` dòng (mặc định 1 triệu, năm 2025). Các lần sau thấy bảng đã có dữ liệu thì bỏ qua seed.
-- Bật OpenMetadata của stack: `COMPOSE_PROFILES=fastapi,openmetadata` trong `.env`, UI ở http://localhost:8595. Cần thêm ~3 GB RAM cho Docker. Nếu đã có OM chạy sẵn trên máy thì không cần profile này, chỉ cần trỏ `om-ingest` vào OM đó (xem mục OpenMetadata).
 
 ### Chạy tách: StarRocks ở máy dev, phần còn lại trên VPS (từ 14/12/2026)
 
@@ -68,77 +72,8 @@ Lưu ý:
 | `cdr_detail` — chi tiết cuộc gọi, partition `call_date` | API 2 (phân trang), API 3 (truy vấn nặng) |
 | `cdr_daily` — tổng hợp ngày × tỉnh, partition `call_date` | API 1 (tra cứu nhỏ) |
 
-View trong `default_catalog.api_views` (`v_kpi_daily_by_province`, `v_cdr_detail`, `v_caller_daily_usage`) ban đầu làm cho DAB. Nay catalog của Data API Platform (`DAPI_CATALOG_SCHEMAS`) và DAB (profile `dab`) dùng, nên vẫn giữ.
-Data API Platform đăng nhập bằng `dapi_runner` rồi `EXECUTE AS` người gọi (xem mục [Danh tính, quyền đọc, chủ sở hữu](#danh-tính-quyền-đọc-chủ-sở-hữu)). Profile `fastapi` cũ vẫn dùng user `api_reader` (chỉ SELECT, resource group `rg_data_api`).
-
-## Gọi API
-
-Qua gateway cần header `apikey`: `bi-local-key`, `loadtest-local-key`, hoặc `limited-local-key` (2 req/s, để kiểm `429`).
-
-| API | FastAPI + YAML |
-| --- | --- |
-| 1. KPI theo tỉnh/ngày | `/v1/kpi/daily-by-province?from_date=2025-01-01&to_date=2025-01-31&province=Ha Noi` |
-| 2. Chi tiết, phân trang | `/v1/cdr/detail?from_date=...&to_date=...&limit=1000` → `has_more`, `next_cursor` |
-| 3. Truy vấn nặng | `/v1/cdr/caller-usage?from_date=2025-01-01&to_date=2025-12-31` |
-| OpenAPI (gọi thẳng :8080) | `/openapi.json`, UI `/docs` |
-
-```bash
-# Qua gateway
-curl -H "apikey: bi-local-key" "localhost:9080/v1/kpi/daily-by-province?from_date=2025-01-01&to_date=2025-01-31"
-
-# Time travel Iceberg (FastAPI): snapshot_id lấy từ log starrocks-init hoặc
-#   SELECT snapshot_id FROM iceberg_catalog.telecom.cdr_daily$snapshots;
-curl "localhost:8080/v1/kpi/daily-by-province?from_date=2025-01-01&to_date=2025-01-31&snapshot_id=<id>"
-
-# 400: khoảng ngày > 31 ngày, limit vượt max_limit, tham số lạ
-curl -i "localhost:8080/v1/kpi/daily-by-province?from_date=2025-01-01&to_date=2025-04-01"
-
-# 429 ở gateway
-for i in 1 2 3 4 5; do curl -s -o /dev/null -w "%{http_code}\n" -H "apikey: limited-local-key" "localhost:9080/v1/kpi/daily-by-province?from_date=2025-01-01&to_date=2025-01-02"; done
-
-# gzip ở gateway: so kích thước
-curl -s -o /dev/null -w "%{size_download}\n" -H "apikey: bi-local-key" "localhost:9080/v1/cdr/detail?from_date=2025-01-01&to_date=2025-01-07&limit=5000"
-curl -s -o /dev/null -w "%{size_download}\n" -H "apikey: bi-local-key" -H "Accept-Encoding: gzip" "localhost:9080/v1/cdr/detail?from_date=2025-01-01&to_date=2025-01-07&limit=5000"
-
-# Timeout: hạ timeout_sec trong fastapi/apis/caller_usage.yaml xuống 6 (StarRocks query_timeout = 1s),
-# `docker compose restart fastapi` -> 504 QUERY_TIMEOUT
-```
-
-## Thêm API khi đang chạy (không build, không restart)
-
-| | FastAPI + YAML |
-| --- | --- |
-| Thao tác | thêm/sửa/xóa một file trong `fastapi/apis/` |
-| Có hiệu lực sau | ~4 s (mỗi worker quét thư mục 5 s một lần) |
-| Định nghĩa sai | từ chối, giữ nguyên bộ API cũ, lỗi xem ở `/_apis` (gồm cả SQL sai tên bảng/cột, cột response thiếu: chạy thử SQL với `LIMIT 0` trước khi lên sóng) |
-| Ảnh hưởng API đang chạy | không (đo: 0 lỗi trên 70 request trong lúc thêm) |
-| Ví dụ | `fastapi/apis/call_type_mix.yaml` (API 4) |
-
-FastAPI: lúc khởi động YAML sai thì service dừng hẳn (fail-fast); khi đang chạy thì bộ YAML mới phải hợp lệ toàn bộ mới được tráo, nên không có trạng thái nửa vời. Hai worker tự quét độc lập nên có thể lệch nhau tối đa một chu kỳ quét. `/_apis` (trạng thái nạp của worker) bị gateway chặn, chỉ gọi thẳng cổng 8080.
-
-Trên k8s: FastAPI mount `apis/` từ ConfigMap (cả thư mục, không dùng `subPath`); kubelet cập nhật file trong khoảng một phút, khung tự nạp, không cần rollout.
-
-### Tạo API bằng cách nhập SQL trên web (FastAPI)
-
-http://localhost:8090/, đăng nhập `admin` / `ADMIN_PASSWORD` trong `.env`. Service `fastapi-admin` dùng chung image với `fastapi`, chỉ khác lệnh chạy.
-
-1. Dán câu SQL (tham số viết `:ten`), bấm **Phân tích SQL**: trang tìm tham số (đoán kiểu theo tên) và chạy thử `LIMIT 0` trên StarRocks để lấy tên + kiểu cột trả về.
-2. Điền name, path, owner, summary; chỉnh kiểu/bắt buộc/min/max của tham số; đặt `max_limit`, khoảng ngày tối đa, cache, cột keyset nếu có.
-3. **Chạy thử**: đi đúng đường xử lý của Data API (kiểm tham số, khoảng ngày, LIMIT, keyset), không cache. Lỗi SQL hiện chi tiết ở đây (Data API thật thì không trả chi tiết).
-4. **Kiểm tra**: kiểm như lúc Data API nạp (cấu trúc, trùng name/path với API khác, chạy thử SQL, đủ cột response) và hiện file YAML sẽ ghi.
-5. **Đăng**: ghi `fastapi/apis/<name>.yaml` (ghi file tạm rồi đổi tên, Data API không bao giờ đọc phải file ghi dở), rồi theo dõi `/_apis` tới khi API được phục vụ. **Lưu nháp** ghi vào `fastapi/drafts/`, chưa lên sóng.
-
-Đo khi chạy thử: API mới gọi được trên :8080 sau 1–4 s, qua gateway có key-auth, rate limit, cache Redis (`X-Cache: HIT` ở lần gọi thứ hai) và có trong `/openapi.json` như API viết tay. Sửa luật (vd `max_date_range_days` 31 → 7) có hiệu lực sau ~2 s; gỡ API thì Data API trả 404 sau ~5 s.
-
-Vì sao làm được mà không cần một "API builder" riêng: trang này chỉ là một cách khác để **viết file YAML**, nó không có runtime riêng. API tạo trên web và API viết tay qua PR là một: cùng định dạng, cùng bộ kiểm (`ApiSpec`, `load_apis`, `probe_sql` trong `main.py`), cùng hành vi.
-
-An toàn và kiểm soát:
-- Chỉ nhận một câu `SELECT`/`WITH`, không `;`, không tự viết `LIMIT`. Lớp chặn thật là user `api_reader` (chỉ SELECT) và resource group `rg_data_api`: chạy thử trên trang cũng không làm được gì hơn API thật.
-- Mỗi lần đăng/gỡ, bản cũ được chép vào `fastapi/apis-history/<name>.<thời điểm>.before-publish|before-delete.yaml`. Khôi phục = chép file đó ngược lại vào `fastapi/apis/` (đã thử).
-- File ghi ra có dòng đầu `# Edited in the admin portal by <người>, <thời điểm>` (bản cũ: `# Tạo/sửa qua trang quản trị: ...`) và ghi chú thay đổi.
-- Service chỉ bind 127.0.0.1, không có route qua gateway, đăng nhập HTTP Basic một tài khoản.
-
-Chưa làm (cần nếu dùng thật): đăng nhập theo người qua SSO/LDAP, luồng duyệt (người tạo lưu nháp, người khác đăng), ghi file qua Git (commit/PR thay vì ghi thẳng thư mục) để có review và lịch sử đầy đủ. Trên k8s, trang này không ghi được vào ConfigMap đang mount; khi đó nó nên tạo PR vào repo chứa `apis/` hoặc gọi API k8s để sửa ConfigMap.
+View trong `default_catalog.api_views` (`v_kpi_daily_by_province`, `v_cdr_detail`, `v_caller_daily_usage`): danh mục của DAPI (`DAPI_CATALOG_SCHEMAS`) đọc.
+DAPI đăng nhập bằng `dapi_runner` rồi `EXECUTE AS` người gọi (xem mục [Danh tính, quyền đọc, chủ sở hữu](#danh-tính-quyền-đọc-chủ-sở-hữu)).
 
 ## Đối chứng: công cụ có sẵn cho "nhập SQL trên web → API"
 
@@ -181,22 +116,9 @@ Rút ra khi dựng Fusio:
 
 Kết luận: Fusio đáp ứng đúng yêu cầu "nhập SQL trên web, có API ngay" và governance có sẵn tốt hơn bản tự làm (audit log, lịch sử phiên bản, role, thùng rác). Nhưng nó không giữ được hợp đồng API mà PoC cần: không kiểm tham số, không chặn khoảng ngày, không kiểm SQL trước khi lên sóng, phân trang offset kèm `COUNT(*)` mỗi request, OpenAPI không có kiểu response. Muốn có những thứ đó trên Fusio phải tự viết schema + action PHP, tức quay về viết code.
 
-## Đo tải (k6)
-
-Trong Git Bash cần `export MSYS_NO_PATHCONV=1` trước, nếu không đường dẫn `/scripts/...` bị đổi thành đường dẫn Windows.
-
-```powershell
-docker compose run --rm k6 run /scripts/api1.js                                  # 50 VU, 60s, qua gateway
-docker compose run --rm -e VIA=direct k6 run /scripts/api1.js                    # gọi thẳng, bỏ gateway
-docker compose run --rm -e VARY=1 k6 run /scripts/api1.js                        # 60 tổ hợp tháng × tỉnh (cache ấm nhanh)
-docker compose run --rm -e VARY=2 k6 run /scripts/api1.js                        # khoảng ngày ngẫu nhiên, gần như không trúng cache
-```
-
 ## OpenMetadata
 
-1. Chọn OM nhận dữ liệu qua `OM_SERVER_URL` trong `.env`:
-   - OM của stack (profile `openmetadata`, UI http://localhost:8595): `http://om-server:8585/api`
-   - OM có sẵn trên máy, publish cổng 8585: `http://host.docker.internal:8585/api`
+1. OM nhận dữ liệu là OM có sẵn trên máy (publish cổng 8585): `OM_SERVER_URL=http://host.docker.internal:8585/api` (mặc định).
 2. Lấy JWT của `ingestion-bot` (Settings → Bots), điền `OM_JWT_TOKEN`; chỉnh `OM_OPENAPI_URL` theo phương án (xem [conf/openmetadata/rest-ingestion.yaml](conf/openmetadata/rest-ingestion.yaml)).
 3. `docker compose run --rm om-ingest` — ingest endpoint vào API Service `lakehouse_data_api` (đổi bằng `OM_SERVICE_NAME`).
 
@@ -298,7 +220,7 @@ certutil -user -addstore Root .\tls\ca.crt     # Chrome/Edge tin CA; Firefox: b�
 
 ## Data API Platform (profile `dapi`): sản phẩm FastAPI thay Fusio
 
-Cùng khung FastAPI + YAML ở trên, thêm hai phần để thành sản phẩm. Người gọi API là **người dùng SSA**: xem danh mục, gửi phiếu yêu cầu, admin duyệt, DAPI cấp client Keycloak cho người đó, mọi truy vấn chạy bằng quyền StarRocks của chính người đó.
+Khung FastAPI + YAML (mỗi API một file), thêm hai phần để thành sản phẩm. Người gọi API là **người dùng SSA**: xem danh mục, gửi phiếu yêu cầu, admin duyệt, DAPI cấp client Keycloak cho người đó, mọi truy vấn chạy bằng quyền StarRocks của chính người đó.
 
 ```
 [partner-net] chương trình của user ──https──► netserve:9443 ── /oauth/token ─► Keycloak (client_credentials, client dapi-*)
@@ -367,7 +289,7 @@ Người dùng danh mục không thấy SQL (SQL lộ tên bảng/cột nội b�
 
 - **Bắt buộc để hiện trong danh mục**: tiêu đề (`summary`, khác tên kỹ thuật) và mô tả (`description`, ≥ 30 ký tự: dữ liệu gì, lọc thế nào, một dòng là gì). Server chặn ở hai chỗ: đăng bản mới của API đang hiện (lỗi ở bước `catalog`) và bật "Show in catalog" (400). Wizard Share as API kiểm trước ở bước Publish và nhắc ngay dưới ô Description. API ẩn thì không bắt buộc ([catalog.py](fastapi/app/control/catalog.py) `catalog_problem`, [apis.py](fastapi/app/control/apis.py)).
 - **API mới mặc định ẩn** (`api.visible DEFAULT false`); wizard bật "Show in the API catalog" sẵn, bỏ tick được.
-- **"How it works" tự sinh từ SQL** (`explain`, sqlglot, ở trang chi tiết danh mục): lọc theo tham số nào (`BETWEEN`, `IN`, so sánh, `(:p IS NULL OR …)` → "chỉ khi truyền `p`"), một dòng là gì (`GROUP BY`), cột tính thế nào (`COUNT(*)`, `SUM(duration_sec)`…), sắp xếp, giới hạn khoảng ngày, `snapshot_id`. Không lộ SQL hay giá trị cố định: literal thành `?`, điều kiện không dùng tham số chỉ đếm số lượng ("Plus N fixed conditions set by the API owner"); `:_after` của phân trang bỏ qua (đã có mục Paging).
+- **"How it works" tự sinh từ SQL** (`explain`, sqlglot, ở trang chi tiết danh mục): lọc theo tham số nào (`BETWEEN`, `IN`, so sánh, `(:p IS NULL OR …)` → "chỉ khi truyền `p`"), một dòng là gì (`GROUP BY`), cột tính thế nào (`COUNT(*)`, `SUM(duration_sec)`…), sắp xếp, giới hạn khoảng ngày. Không lộ SQL hay giá trị cố định: literal thành `?`, điều kiện không dùng tham số chỉ đếm số lượng ("Plus N fixed conditions set by the API owner"); `:_after` của phân trang bỏ qua (đã có mục Paging).
 - Xem danh mục như user thường: [scripts/catalog_check.py](scripts/catalog_check.py).
 - Lưu ý dữ liệu: `ssa_kpi` đếm `COUNT(*)` trên `cdr_daily` (đã tổng hợp, 1 dòng cho mỗi ngày × tỉnh), nên cột `calls` là **số ngày có số liệu**, không phải số cuộc gọi. Mô tả ghi rõ và chỉ sang `province_summary`.
 
@@ -498,63 +420,6 @@ Phát hiện về Ranger Admin 2.9.0 (image `apache/ranger`):
 - IP container `netserve` đổi mỗi lần tạo lại: guard tin proxy theo tên (`TRUSTED_PROXY_HOSTS`, phân giải lại mỗi 30 s), không theo IP cố định.
 - Chưa làm: chia nhiều bản `dapi-portal` (các vòng nền đang giả định một bản), mTLS, cảnh báo ra ngoài (mail/chat).
 
-## DAB thử lại (profile `dab`, 11/12/2026)
-
-Lần 04/12, DAB 1.4.26 introspect được StarRocks nhưng mọi truy vấn đều lỗi. Lần này dùng DAB 2.1.7: SQL nó sinh cho nhánh MySQL vẫn y hệt, nên đặt ProxySQL vào giữa để viết lại câu SQL trước khi tới StarRocks. DAB không cần sửa gì.
-
-```
-client ──► dab :5000 ──► dab-sqlrewrite (ProxySQL :6033, 3 rule regex) ──► StarRocks ──► view api_views.*
-```
-
-```powershell
-docker compose --profile dab up -d            # hoặc thêm dab vào COMPOSE_PROFILES
-curl "http://127.0.0.1:5000/api/kpi?`$filter=province eq 'Ha Noi' and call_date ge 2025-03-01T00:00:00Z&`$first=5"
-```
-
-Entity khai báo ở [dab/dab-config.json](dab/dab-config.json), mỗi entity là một view: `/api/kpi`, `/api/cdr`, `/api/caller-usage`. Swagger ở `/swagger`, OpenAPI ở `/api/openapi`, GraphQL ở `/graphql`.
-
-Ba chỗ StarRocks 3.4.8 không chạy được SQL của DAB, và rule tương ứng trong [dab/proxysql.cnf.tpl](dab/proxysql.cnf.tpl):
-
-| SQL của DAB | Lỗi trên StarRocks | Viết lại thành |
-| --- | --- | --- |
-| `JSON_OBJECT('k', col, ...)` | `json_object` không nhận `date`, `datetime` | `TO_JSON(NAMED_STRUCT('k', col, ...))` |
-| `JSON_ARRAYAGG(x)` | Không có hàm | `PARSE_JSON(CONCAT('[', ARRAY_JOIN(ARRAY_AGG(CAST(x AS VARCHAR)), ','), ']'))` |
-| `WHERE pk = @p ORDER BY pk LIMIT 1` (lấy theo khoá) | Bug planner: mọi khoá ORDER BY bị WHERE ép thành hằng, bên ngoài lại dùng biểu thức trên cột đó, FE ném NullPointerException ("Unknown error") | `ORDER BY COALESCE(pk, pk)` |
-
-Đã kiểm (DAB 2.1.7, StarRocks 3.4.8, 1 triệu dòng):
-
-- REST: `$filter` (=, >=, <=, and, chuỗi, số, datetime), `$orderby`, `$select`, `$first`, lấy theo khoá đơn và khoá ghép (`/api/kpi/call_date/2025-01-01/province/Ha%20Noi`).
-- GraphQL: danh sách có filter, orderBy, phân trang cursor; truy vấn `_by_pk`.
-- Phân trang `$after`: đi hết các trang rồi đối chiếu với `COUNT(*)` trên StarRocks. Đủ dòng, không trùng, đúng thứ tự trên 3 kịch bản: KPI 310 dòng/9 trang; CDR 19.178 dòng/4 trang (`$first=5000`); CDR sắp theo `duration_sec desc`, 8.219 dòng/9 trang.
-- Partition pruning còn giữ: lọc 1 tháng thì StarRocks chỉ quét 310 dòng.
-- SQL injection (`province eq 'x'' OR ''1''=''1'`) trả rỗng, vì DAB truyền tham số.
-- Độ trễ một request: 55–80 ms, trong đó StarRocks 30–50 ms.
-
-Đo tải API 1, k6 50 VU × 30 s, `VARY=2` (khoảng ngày ngẫu nhiên), đo cùng ngày trên cùng máy:
-
-| | p50 | p95 | req/s | Lỗi |
-| --- | --- | --- | --- | --- |
-| FastAPI trực tiếp | 241 ms | 414 ms | 204 | 0 |
-| DAB, lượt đầu (JIT .NET chưa ấm) | 323 ms | 549 ms | 142 | 0 |
-| DAB, lượt hai | 247 ms | 340 ms | 196 | 0 |
-
-Khi có tải: DAB ~160 MB RAM, ProxySQL ~14 MB. StarRocks lên ~790% CPU, nên cả hai phương án đều bị StarRocks chặn trần.
-
-```powershell
-docker compose --profile loadtest run --rm -e VIA=dab -e VARY=2 -e DURATION=30s k6 run /scripts/api1.js
-```
-
-Giới hạn còn lại:
-
-- **Ngày trong `$filter` phải viết dạng datetime**: `call_date ge 2025-01-01T00:00:00Z` chạy, `call_date ge 2025-01-01` trả 500. Lỗi nằm ở DAB, không phải StarRocks: OData parse literal ngày thành `Edm.Date`, driver MySqlConnector không nhận kiểu này ("Parameter type Date is not supported"). GraphQL không bị.
-- Định dạng thời gian khác nhau giữa hai cổng: REST trả `"2025-01-01 00:02:37"` (định dạng của `to_json` trong StarRocks), GraphQL trả `"2025-01-01T00:02:37Z"`.
-- `to_json` trả cột `decimal` thành chuỗi (`"1.5"`). View hiện tại không có cột decimal.
-- Rule regex chỉ xử lý entity phẳng. Relationship giữa các entity sinh `JSON_OBJECT` lồng nhau, rule không khớp, câu SQL sẽ lỗi.
-- `/health` trả 500: health check chi tiết của DAB không hỗ trợ MySQL ("Database type 'MySQL' is not supported").
-- Phần đánh giá cũ vẫn đúng: OpenAPI chỉ có tham số chung (`$filter`, `$select`...), không có tham số nghiệp vụ. Không chặn được khoảng ngày hay `limit` theo từng API, chỉ có `max-page-size` chung (5000). Không có cache nếu không bật cache của DAB. Muốn API mới thì phải tạo view trước.
-- ProxySQL viết lại SQL bằng regex là một lớp phụ thuộc vào đúng dạng SQL DAB sinh ra. Nâng DAB lên bản mới phải chạy lại phần kiểm ở trên.
-- `host.mode` để `development`, để có Swagger và thông báo lỗi chi tiết. Auth đang dùng `Simulator`, role `anonymous` chỉ đọc. Chưa nối Keycloak.
-
 ## Kết quả chạy thử (04/12/2026, Docker Desktop 8.7 GB RAM, 12 CPU)
 
 > DAB và WSO2 MI đã gỡ khỏi stack ngày 08/12/2026 (không dùng nữa). Số liệu của hai phương án dưới đây giữ lại làm căn cứ so sánh. Cột DAB 1.4.26 đã cũ: DAB 2.1.7 chạy được với StarRocks qua lớp viết lại SQL, xem [DAB thử lại](#dab-thử-lại-profile-dab-11122026).
@@ -570,7 +435,6 @@ Hạ tầng: HDFS, HMS, StarRocks 3.4.8 + Iceberg, Redis, Kong đều lên và q
 | Định dạng | JSON phẳng, CSV | — | JSON phẳng (không có CSV) |
 | Cache | Redis, dùng chung giữa các worker | — | Mediator cache trong bộ nhớ của từng node, header `X-Cache` |
 | Lỗi backend | 503 / 504 / 500, chi tiết chỉ ghi log | — | 503 (đã thử bằng cách dừng StarRocks) / 504 / 500, chi tiết chỉ ghi log |
-| Time travel (`snapshot_id`) | Có | — | Không làm |
 | SQL injection (`province=x' OR '1'='1`) | Trả rỗng | — | Trả rỗng |
 | Gateway | key-auth 401 / 429 / gzip 701 KB → 102 KB | Định tuyến được | key-auth 401, chặn data service nội bộ `/services` (404) |
 | RAM container khi có tải | ~180 MB | — | ~1,3 GB (thêm ~260 MB nếu chạy ICP) |
@@ -603,30 +467,26 @@ Chưa kiểm được:
 ## Cấu trúc
 
 ```
-docker-compose.yml          toàn bộ stack
+docker-compose.yml          toàn bộ stack; docker-compose.vps.yml: phần chạy trên VPS
 .env / .env.example         profile đang chọn, mật khẩu, cổng, phiên bản
 conf/hadoop, conf/hive      cấu hình HDFS client + Hive Metastore
-conf/kong/kong.yml          gateway: route, key-auth, rate limit
-conf/openmetadata/          cấu hình ingestion REST
-starrocks/init/             Iceberg catalog/bảng, seed, view api_views, user + resource group
-dab/dab-config.json         DAB: entity = view trong api_views (profile dab)
-dab/proxysql.cnf.tpl        ProxySQL: 3 rule regex viết lại SQL của DAB cho StarRocks
-fastapi/                    khung FastAPI + YAML; API ở fastapi/apis/*.yaml
-                            app/admin.py + app/admin_ui.html: trang tạo API từ SQL;
-                            drafts/ (bản nháp), apis-history/ (bản trước mỗi lần đăng/gỡ)
-ldap/                       image OpenLDAP (Alpine) + entrypoint.sh: cấu hình cn=config, dữ liệu mẫu
 conf/keycloak/realm-poc.json  realm poc: LDAP federation + mapper, nhóm, client etl-job / lab-cli
+conf/netserve/nginx.conf    proxy TLS: 8443 -> keycloak, 9443 -> DAPI
+conf/openmetadata/          cấu hình ingestion (om-ingest)
+starrocks/init/             Iceberg catalog/bảng, seed, view api_views, user
+ldap/                       image OpenLDAP (Alpine) + entrypoint.sh: cấu hình cn=config, dữ liệu mẫu
+ranger/                     service def StarRocks + policy nền cho Ranger
 tls/gen-pki.sh, tls/ca.crt  job pki-init: CA nội bộ + cert netserve; ca.crt phát cho bên gọi (cũng ở https://netserve/ca.crt)
-conf/netserve/nginx.conf    proxy TLS: 8443 -> keycloak, 9443 -> Data API Platform
-fastapi/app/guard.py        Data API Platform: JWT + chính sách + hạn mức (AUTH_MODE=jwt)
-fastapi/app/control/        portal + control plane (SSO, soạn/đăng API, danh mục, phiếu yêu cầu, quyền gọi, client theo người dùng, audit, usage); ui/ là giao diện
-fastapi/app/apitools.py     bộ kiểm/suy schema/chạy thử SQL dùng chung cho admin.py và portal
-fastapi/dapi-apis/           bộ API đang phục vụ của profile dapi (portal ghi, dapi-api đọc); dapi-apis-history/ bản trước
+fastapi/app/main.py         data plane: nạp YAML, sinh endpoint, phân trang, xuất file
+fastapi/app/guard.py        JWT + chính sách + hạn mức (AUTH_MODE=jwt)
+fastapi/app/export*.py      job xuất file (hàng đợi Redis) + worker
+fastapi/app/apitools.py     kiểm spec, phân tích SQL, chạy thử (portal dùng)
+fastapi/app/control/        portal + control plane (SSO, soạn/đăng API, danh mục, phiếu yêu cầu, quyền gọi, client, audit, usage); ui/ là giao diện
+fastapi/dapi-apis/          bộ API đang phục vụ (portal ghi, dapi-api đọc); dapi-apis-history/ bản trước
 scripts/dapi_keycloak_setup.py  job dapi-keycloak-init: client dapi-portal, dapi-control, scope dapi-api-audience
-scripts/dapi_redeploy.sh     build lại image và tạo lại dapi-api + dapi-portal
-scripts/vps.sh               đồng bộ/chạy stack trên VPS, tunnel tới StarRocks local
+scripts/dapi_redeploy.sh    build lại image và tạo lại dapi-api, dapi-portal, dapi-export-worker
+scripts/vps.sh              đồng bộ/chạy stack trên VPS, tunnel tới StarRocks local
 scripts/e2e_*.py, catalog_check.py, ssa_sim.py  kiểm thử đầu-cuối luồng người dùng
-partner/dapi_client.py       client mẫu cho Data API Platform: cache token, 401 xin lại, 429 chờ Retry-After
-loadtest/api1.js            kịch bản k6 (VIA=gateway|direct|dab)
-loadtest/dapi_resources.js   k6: API nặng + API nhẹ chạy cùng lúc, đo API nặng có làm API nhẹ chậm không
+partner/dapi_client.py      client mẫu: cache token, 401 xin lại, 429 chờ Retry-After
+bench/                      đo tải, ngưỡng response, xuất file (bench/RESULTS.md)
 ```

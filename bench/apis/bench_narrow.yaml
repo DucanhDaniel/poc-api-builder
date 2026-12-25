@@ -1,0 +1,24 @@
+# Benchmark (bench/README.md): 5 cột. max_limit rất cao chỉ để đo, KHÔNG dùng ở môi trường thật.
+name: bench_narrow
+path: /v1/bench/narrow
+group: bench
+owner: bench
+summary: Benchmark, bảng hẹp 5 cột
+timeout_sec: 300
+default_limit: 1000
+max_limit: 2000000
+cache_ttl_sec: 0
+pagination:
+  key: id
+  initial: 0
+response:
+  id: int
+  d: date
+  k: int
+  v: float
+  s: str
+sql: |
+  SELECT id, d, k, v, s
+  FROM default_catalog.bench.narrow
+  WHERE id > :_after
+  ORDER BY id

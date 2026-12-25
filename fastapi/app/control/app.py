@@ -14,10 +14,11 @@ from fastapi import Depends, FastAPI, Request  # noqa: E402
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 
-from . import access, access_requests, apis, audit, auth, catalog, clients, db, jobs, policy, ssa, usage  # noqa: E402
+from . import access, access_requests, apis, audit, auth, catalog, clients, db, exports, jobs, policy, ssa, usage  # noqa: E402
 from . import settings as S  # noqa: E402
 from .auth import User, current_user, require  # noqa: E402
 from .rt import http, redis  # noqa: E402
+from app import export as xp  # noqa: E402
 
 log = logging.getLogger("dapi.portal")
 UI_DIR = Path(__file__).with_name("ui")
@@ -62,7 +63,7 @@ app.add_api_route("/portal/auth/login", auth.login, methods=["GET"])
 app.add_api_route("/portal/auth/callback", auth.callback, methods=["GET"])
 app.add_api_route("/portal/auth/logout", auth.logout, methods=["POST"])
 for r in (apis.router, catalog.router, access_requests.router, clients.router, usage.router, audit.router,
-          ssa.router):
+          ssa.router, exports.router):
     app.include_router(r)
 app.mount("/portal/static", StaticFiles(directory=UI_DIR), name="static")
 
@@ -71,7 +72,7 @@ app.mount("/portal/static", StaticFiles(directory=UI_DIR), name="static")
 async def me(user: User = Depends(current_user)) -> dict:
     return {**user.model_dump(), "permissions": sorted(p for p in auth.PERMS if user.can(p)),
             "public_api_url": S.PUBLIC_API_URL, "token_url": f"{S.PUBLIC_API_URL}/oauth/token",
-            "share_defaults": S.SHARE_DEFAULTS}
+            "share_defaults": S.SHARE_DEFAULTS, "export_enabled": xp.ENABLED}
 
 
 @app.get("/portal/api/overview")

@@ -26,3 +26,7 @@ services:
 
   dapi-portal:
     extra_hosts: ["starrocks:host-gateway"]
+
+  # StarRocks (máy dev) ghi file vào MinIO trên VPS qua ssh -L 19900 (DAPI_S3_ENDPOINT_FOR_STARROCKS)
+  dapi-export-worker:
+    extra_hosts: ["starrocks:host-gateway"]
