@@ -707,16 +707,23 @@ def pool_status() -> list[dict]:
 
 class DirectStarRocks(_Runner):
     """Mỗi lần gọi mở MỘT kết nối riêng rồi đóng (không pool): dùng cho danh tính người dùng (user JWT) và các
-    user quản trị của control plane. `connect` trả kết nối mysql.connector đã đăng nhập."""
+    user quản trị của control plane. `connect` trả kết nối mysql.connector đã đăng nhập; `role` (nếu có) được
+    SET ROLE trước mỗi câu (chế độ native: user dò quyền chỉ mang role của một nhóm)."""
 
-    def __init__(self, connect, label: str = "") -> None:
-        self._connect, self.label = connect, label
+    def __init__(self, connect, role: Optional[str] = None, label: str = "") -> None:
+        self._connect, self._role, self.label = connect, role, label
 
     def execute_raw(self, sql: str, args: tuple, query_timeout_sec: int,
                     prepared: Optional[bool] = None) -> tuple[list[tuple], list[tuple]]:
         try:
             conn = self._connect()
             try:
+                if self._role:
+                    cur = conn.cursor()
+                    try:
+                        cur.execute(f"SET ROLE {self._role}")
+                    finally:
+                        cur.close()
                 return run_on(conn, sql, args, query_timeout_sec, USE_PREPARED if prepared is None else prepared)
             finally:
                 conn.close()
