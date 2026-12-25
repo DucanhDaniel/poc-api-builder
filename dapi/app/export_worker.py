@@ -18,13 +18,26 @@ tạm sót lại quá EXPORT_TMP_MAX_AGE_SEC -> DROP.
 """
 
 import os
+import signal
+
+# Bắt SIGTERM ngay từ đầu, trước các import nặng (~4 s): trong container, process là PID 1 và PID 1 BỎ QUA tín hiệu
+# chưa có handler -> pod bị xóa lúc đang khởi động sẽ treo tới hết terminationGracePeriodSeconds rồi bị SIGKILL.
+_early_stop = False
+
+
+def _on_early_stop(signum, frame) -> None:  # noqa: ANN001
+    global _early_stop
+    _early_stop = True
+
+
+signal.signal(signal.SIGTERM, _on_early_stop)
+signal.signal(signal.SIGINT, _on_early_stop)
 
 os.environ.setdefault("API_STARTUP_LOAD", "false")   # không nạp YAML: job mang sẵn SQL đã dựng
 
 import asyncio  # noqa: E402
 import concurrent.futures  # noqa: E402
 import logging  # noqa: E402
-import signal  # noqa: E402
 import socket  # noqa: E402
 import time  # noqa: E402
 
@@ -384,6 +397,8 @@ async def main() -> None:
             loop.add_signal_handler(sig, stop.set)
         except NotImplementedError:   # Windows
             pass
+    if _early_stop:                   # SIGTERM tới trong lúc import
+        stop.set()
     slots = [asyncio.create_task(slot(i, stop)) for i in range(CONCURRENCY)]
     # Vòng theo dõi hủy + nhịp sống của từng job vẫn chạy trong lúc chờ job dở chạy xong
     tasks = [asyncio.create_task(recover_forever()), asyncio.create_task(sweep_forever()),
