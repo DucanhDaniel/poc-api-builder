@@ -53,13 +53,13 @@ Hai bên nối với nhau bằng một SSH tunnel chạy ở máy dev:
 ```sh
 docker compose up -d starrocks starrocks-init   # máy dev: StarRocks + HDFS + Hive
 sh scripts/vps.sh tunnel        # giữ chạy: -L 8095 portal, 8443 Keycloak, 9443 Data API, 18180 JWKS; -R 19030 StarRocks
-sh scripts/vps.sh sync          # đẩy code lên ~/poc-api-builder (không đẩy .git, .env, fastapi/dapi-apis*)
+sh scripts/vps.sh sync          # đẩy code lên ~/poc-api-builder (không đẩy .git, .env, var/apis*)
 sh scripts/vps.sh env           # đẩy .env (bỏ VPS_*, đặt COMPOSE_FILE gồm docker-compose.vps.yml)
 sh scripts/vps.sh up            # build + chạy các dịch vụ của VPS (--no-deps, không kéo StarRocks theo)
 sh scripts/vps.sh compose up -d --build --no-deps dapi-api dapi-portal   # sửa code DAPI xong
 ```
 
-Đăng nhập VPS bằng khóa `~/.ssh/poc_vps_ed25519`, không dùng mật khẩu. Mọi cổng trên VPS chỉ bind `127.0.0.1` và vào qua tunnel. CA nội bộ (volume `pki`) giống nhau ở hai máy; StarRocks dùng cert do CA này ký (`starrocks/tls-start.sh`).
+Đăng nhập VPS bằng khóa `~/.ssh/poc_vps_ed25519`, không dùng mật khẩu. Mọi cổng trên VPS chỉ bind `127.0.0.1` và vào qua tunnel. CA nội bộ (volume `pki`) giống nhau ở hai máy; StarRocks dùng cert do CA này ký (`deploy/starrocks/tls-start.sh`).
 
 Lưu ý:
 - Độ trễ và số liệu tải đo ở chế độ này không đại diện, vì mỗi truy vấn đi qua tunnel về máy dev.
@@ -119,7 +119,7 @@ Kết luận: Fusio đáp ứng đúng yêu cầu "nhập SQL trên web, có API
 ## OpenMetadata
 
 1. OM nhận dữ liệu là OM có sẵn trên máy (publish cổng 8585): `OM_SERVER_URL=http://host.docker.internal:8585/api` (mặc định).
-2. Lấy JWT của `ingestion-bot` (Settings → Bots), điền `OM_JWT_TOKEN`; chỉnh `OM_OPENAPI_URL` theo phương án (xem [conf/openmetadata/rest-ingestion.yaml](conf/openmetadata/rest-ingestion.yaml)).
+2. Lấy JWT của `ingestion-bot` (Settings → Bots), điền `OM_JWT_TOKEN`; chỉnh `OM_OPENAPI_URL` theo phương án (xem [deploy/openmetadata/rest-ingestion.yaml](deploy/openmetadata/rest-ingestion.yaml)).
 3. `docker compose run --rm om-ingest` — ingest endpoint vào API Service `lakehouse_data_api` (đổi bằng `OM_SERVICE_NAME`).
 
 Không dựng Airflow ingestion (tiết kiệm RAM), nên ingestion chạy bằng CLI. Job lineage bảng → endpoint là việc tiếp theo của PoC.
@@ -132,7 +132,7 @@ OM 2.x đổi cấu hình connector REST: URL nằm trong `openAPISchemaConnecti
 OM_SERVER_URL=http://host.docker.internal:8585/api OM_JWT_TOKEN=<jwt ingestion-bot> docker compose run --rm --entrypoint "metadata ingest -c /config/starrocks-ingestion.yaml" om-ingest
 ```
 
-Kết quả: service `lakehouse_starrocks` → `iceberg_catalog.telecom.cdr_daily`, `cdr_detail` (loại Iceberg, đủ cột và kiểu). Cấu hình ở [conf/openmetadata/starrocks-ingestion.yaml](conf/openmetadata/starrocks-ingestion.yaml); điền tay trên UI của OM cũng theo đúng các giá trị đó.
+Kết quả: service `lakehouse_starrocks` → `iceberg_catalog.telecom.cdr_daily`, `cdr_detail` (loại Iceberg, đủ cột và kiểu). Cấu hình ở [deploy/openmetadata/starrocks-ingestion.yaml](deploy/openmetadata/starrocks-ingestion.yaml); điền tay trên UI của OM cũng theo đúng các giá trị đó.
 - Connector StarRocks của OM không biết catalog: liệt kê bảng qua `information_schema` của catalog đang dùng. Phải để trống *Database Schema* (connector đưa nó vào URL; `telecom` → `Unknown database`) và thêm connection argument `init_command: SET CATALOG iceberg_catalog`, lọc schema `^telecom$`.
 - User riêng `om_reader`: ngoài `USAGE` catalog + `SELECT` bảng còn cần `SELECT` trên `information_schema` của catalog Iceberg (thiếu → lỗi 5203 "SELECT privilege(s) on TABLE tables"). DBeaver duyệt cây bảng Iceberg cũng cần quyền này.
 - Xem dữ liệu bằng DBeaver: dùng user `data_viewer` / `DATA_VIEWER_PASSWORD` (chỉ SELECT trên `iceberg_catalog.telecom`, `information_schema` của catalog đó và view `api_views`). Kết nối MySQL `127.0.0.1:9030`, database `iceberg_catalog.telecom`, driver properties `useSSL=false`, `allowPublicKeyRetrieval=true`.
@@ -153,9 +153,9 @@ trình duyệt ──► Keycloak :8180 (realm poc) ──bind kiểm mật kh�
 docker compose --profile sso up -d --build openldap keycloak   # chỉ bật SSO, không kéo cả stack lakehouse
 ```
 
-Không cần thêm `sso` vào `COMPOSE_PROFILES` nếu chỉ muốn chạy riêng. Lần đầu OpenLDAP nạp dữ liệu mẫu, Keycloak import realm từ [conf/keycloak/realm-poc.json](conf/keycloak/realm-poc.json) (~1 phút). Các lần sau giữ nguyên dữ liệu: sửa script hay file JSON thì phải xóa volume `ldap_data` / `keycloak_db` mới có hiệu lực (xóa `ldap_data` thì xóa luôn `keycloak_db`, vì user đã import gắn với `entryUUID` cũ).
+Không cần thêm `sso` vào `COMPOSE_PROFILES` nếu chỉ muốn chạy riêng. Lần đầu OpenLDAP nạp dữ liệu mẫu, Keycloak import realm từ [deploy/keycloak/realm-poc.json](deploy/keycloak/realm-poc.json) (~1 phút). Các lần sau giữ nguyên dữ liệu: sửa script hay file JSON thì phải xóa volume `ldap_data` / `keycloak_db` mới có hiệu lực (xóa `ldap_data` thì xóa luôn `keycloak_db`, vì user đã import gắn với `entryUUID` cũ).
 
-**OpenLDAP** ([ldap/](ldap/)): image tự build từ Alpine 3.25 (OpenLDAP 2.6.15, 18 MB), overlay `memberOf` + `refint`, cấm đọc ẩn danh.
+**OpenLDAP** ([deploy/ldap/](deploy/ldap/)): image tự build từ Alpine 3.25 (OpenLDAP 2.6.15, 18 MB), overlay `memberOf` + `refint`, cấm đọc ẩn danh.
 
 | Mục | DN | Ghi chú |
 | --- | --- | --- |
@@ -204,12 +204,12 @@ Mô phỏng mạng nội bộ bằng hai mạng Docker. Hệ thống gọi chỉ
              cổng 80 đóng  cert CN/SAN=netserve, ký bởi "PoC Data API Internal Root CA"
 ```
 
-- `pki-init` ([tls/gen-pki.sh](tls/gen-pki.sh)) tạo CA riêng (EC P-256, 10 năm) và cert `netserve` (397 ngày, SAN `DNS:netserve`).
-  - Khóa riêng chỉ nằm trong volume `pki`. Chỉ `ca.crt` được chép ra [tls/ca.crt](tls/ca.crt) để phát cho bên gọi.
+- `pki-init` ([deploy/tls/gen-pki.sh](deploy/tls/gen-pki.sh)) tạo CA riêng (EC P-256, 10 năm) và cert `netserve` (397 ngày, SAN `DNS:netserve`).
+  - Khóa riêng chỉ nằm trong volume `pki`. Chỉ `ca.crt` được chép ra [deploy/tls/ca.crt](deploy/tls/ca.crt) để phát cho bên gọi.
   - Chạy lại thì giữ nguyên, trừ khi cert sai SAN hoặc còn dưới 30 ngày.
   - Lên thật: thay `netserve.crt/.key` bằng cert do CA nội bộ của công ty cấp; bên gọi thường đã tin sẵn CA đó.
 - nginx ghi đè (không nối thêm) `X-Real-IP` trong từng `location`, vì guard dùng nguyên giá trị này cho allow-list IP. nginx không kế thừa `proxy_set_header` ở cấp `http` khi `location` có header riêng.
-- Chương trình gọi mẫu: `docker compose run --rm -e DAPI_CLIENT_ID=dapi-... -e DAPI_CLIENT_SECRET=... dapi-client` ([partner/dapi_client.py](partner/dapi_client.py)).
+- Chương trình gọi mẫu: `docker compose run --rm -e DAPI_CLIENT_ID=dapi-... -e DAPI_CLIENT_SECRET=... dapi-client` ([examples/partner_client.py](examples/partner_client.py)).
 
 **Máy host đóng vai máy của DE** (làm một lần, PowerShell chạy quyền admin):
 
@@ -231,10 +231,10 @@ Khung FastAPI + YAML (mỗi API một file), thêm hai phần để thành sản
                                                               └── Ranger REST: SELECT của user trên bảng, impersonate cho dapi_runner
 ```
 
-- **Data plane** (`dapi-api`): FastAPI ở trên + [app/guard.py](fastapi/app/guard.py). Mỗi request: JWT (JWKS, `iss`, `aud=dapi-api`) → client `azp` → chính sách trong Redis `dapi:client:<client_id>` (user, chưa thu hồi, token cấp sau lần đổi secret, API đã được duyệt cho user, IP nằm trong danh sách của API đó) → **Lua script nguyên tử** GCRA theo user × API (request/phút + burst). Request bị từ chối không trừ hạn mức; 429 có `Retry-After`. Câu SQL chạy trên pool của riêng user: kết nối đăng nhập bằng `dapi_runner` rồi `EXECUTE AS '<user>'@'%' WITH NO REVERT`, nên StarRocks/Ranger kiểm đúng quyền của user. Sau mỗi request ghi một dòng usage vào Redis Stream.
-- **Control plane** (`dapi-portal`, [app/control/](fastapi/app/control/)): đăng nhập SSO (OIDC code + PKCE), giao diện nằm trong trang SSA mô phỏng (`/portal/ssa`). Vai trò từ nhóm LDAP: `admins` → quản trị (đăng API, duyệt phiếu, quản lý quyền gọi); mọi người dùng đăng nhập có `catalog.read`, `request.create`, `client.self`.
-  - API: Share as API từ SQL Editor → kiểm, chạy thử → **đăng**; chọn hiện / ẩn trong API Catalog. Rollback, ngừng hỗ trợ, gỡ, xóa, health check. File YAML trong `fastapi/dapi-apis/` là nguồn chạy thật.
-  - Danh mục (`/portal/api/catalog`): API đang hiện trong danh mục, kể cả khi user không đọc được bảng phía sau: request, response, ví dụ, OpenAPI, bảng kèm mô tả + cấu trúc cột. Mô tả bảng/cột: thật thì lấy từ OpenMetadata, PoC đọc [catalog_metadata.yaml](fastapi/app/control/catalog_metadata.yaml).
+- **Data plane** (`dapi-api`): FastAPI ở trên + [app/guard.py](dapi/app/guard.py). Mỗi request: JWT (JWKS, `iss`, `aud=dapi-api`) → client `azp` → chính sách trong Redis `dapi:client:<client_id>` (user, chưa thu hồi, token cấp sau lần đổi secret, API đã được duyệt cho user, IP nằm trong danh sách của API đó) → **Lua script nguyên tử** GCRA theo user × API (request/phút + burst). Request bị từ chối không trừ hạn mức; 429 có `Retry-After`. Câu SQL chạy trên pool của riêng user: kết nối đăng nhập bằng `dapi_runner` rồi `EXECUTE AS '<user>'@'%' WITH NO REVERT`, nên StarRocks/Ranger kiểm đúng quyền của user. Sau mỗi request ghi một dòng usage vào Redis Stream.
+- **Control plane** (`dapi-portal`, [app/control/](dapi/app/control/)): đăng nhập SSO (OIDC code + PKCE), giao diện nằm trong trang SSA mô phỏng (`/portal/ssa`). Vai trò từ nhóm LDAP: `admins` → quản trị (đăng API, duyệt phiếu, quản lý quyền gọi); mọi người dùng đăng nhập có `catalog.read`, `request.create`, `client.self`.
+  - API: Share as API từ SQL Editor → kiểm, chạy thử → **đăng**; chọn hiện / ẩn trong API Catalog. Rollback, ngừng hỗ trợ, gỡ, xóa, health check. File YAML trong `var/apis/` là nguồn chạy thật.
+  - Danh mục (`/portal/api/catalog`): API đang hiện trong danh mục, kể cả khi user không đọc được bảng phía sau: request, response, ví dụ, OpenAPI, bảng kèm mô tả + cấu trúc cột. Mô tả bảng/cột: thật thì lấy từ OpenMetadata, PoC đọc [catalog_metadata.yaml](dapi/app/control/catalog_metadata.yaml).
   - Phiếu yêu cầu, quyền gọi theo user × API, client Keycloak: xem mục dưới.
   - Nhật ký thao tác chỉ ghi thêm, thống kê sử dụng theo user/API/mã lỗi/IP.
   - **Cô lập tài nguyên chưa làm**: mọi API chạy chung resource group `rg_dapi_api` của `dapi_runner`.
@@ -256,7 +256,7 @@ sh scripts/vps.sh redeploy                     # dev trên VPS: sync + build l�
 2. **Gửi phiếu** (PYC): chọn các API cần; mỗi API ghi IP/CIDR sẽ gọi (bắt buộc, cấm `0.0.0.0/0`) và tốc độ đề xuất (request/phút); lý do. Hoặc "Request a new API": tiêu đề, mô tả dữ liệu cần, bảng gợi ý. Mỗi API chỉ có một dòng đang chờ cho mỗi user (409). Hủy được phiếu đang chờ.
 3. **Admin duyệt** (Admin › API Requests, `#/admin/requests`): từng dòng duyệt / từ chối, sửa IP và tốc độ trước khi duyệt; xin API mới thì admin dựng API từ SQL Editor rồi chọn API đó cho dòng phiếu. Duyệt thì:
    - ghi `user_grant` (burst = rpm/10, tối thiểu 1);
-   - kiểm người đó đã có tài khoản StarRocks riêng (`SHOW AUTHENTICATION FOR`). DAPI **không tạo** user: môi trường thật mỗi người đã có tài khoản StarRocks (OIDC với FreeIPA); PoC tạo sẵn trong [05-dapi-identity.sql](starrocks/init/05-dapi-identity.sql). Chưa có thì 409 `NO_DB_ACCOUNT`, không duyệt gì. `EXECUTE AS` cần user thật, không dùng được với user ảo của security integration;
+   - kiểm người đó đã có tài khoản StarRocks riêng (`SHOW AUTHENTICATION FOR`). DAPI **không tạo** user: môi trường thật mỗi người đã có tài khoản StarRocks (OIDC với FreeIPA); PoC tạo sẵn trong [05-dapi-identity.sql](deploy/starrocks/init/05-dapi-identity.sql). Chưa có thì 409 `NO_DB_ACCOUNT`, không duyệt gì. `EXECUTE AS` cần user thật, không dùng được với user ảo của security integration;
    - Ranger REST: thêm user vào policy `dapi: <catalog.db.bảng>` (SELECT, priority override) của mọi bảng các API được duyệt đọc, và vào policy `dapi: impersonate API callers` (resource `user`, item `dapi_runner` → `impersonate`);
    - đẩy chính sách xuống Redis: có hiệu lực ngay. Ranger lỗi thì trả quyền về như trước, phiếu vẫn chờ (502).
 4. **Mỗi user một client, DAPI tạo**: lần duyệt đầu tiên cho user ít nhất một API thì DAPI tạo client Keycloak `dapi-<user>` (Keycloak lỗi lúc đó thì job 2 phút tạo bù). User không tự tạo client. Client không có hạn; hết API thì client không gọi được gì (`API_NOT_GRANTED`). Token sống 5 phút, `aud=dapi-api`.
@@ -268,7 +268,7 @@ sh scripts/vps.sh redeploy                     # dev trên VPS: sync + build l�
 
 Header trả về: `X-DAPI-Usage` (`api.calls_today`, `api.rpm_remaining`, `user.calls_today`, `resets_at`), `RateLimit-Remaining`.
 
-Kiểm thử đầu-cuối: [scripts/e2e_user_flow.py](scripts/e2e_user_flow.py) (user `cuong.le`, admin `an.nguyen`, API `kpi_daily_by_province`, StarRocks 3.5.15 + Ranger), [scripts/e2e_one_call.py](scripts/e2e_one_call.py), [scripts/e2e_no_account.py](scripts/e2e_no_account.py):
+Kiểm thử đầu-cuối: [tests/e2e/e2e_user_flow.py](tests/e2e/e2e_user_flow.py) (user `cuong.le`, admin `an.nguyen`, API `kpi_daily_by_province`, StarRocks 3.5.15 + Ranger), [tests/e2e/e2e_one_call.py](tests/e2e/e2e_one_call.py), [tests/e2e/e2e_no_account.py](tests/e2e/e2e_no_account.py):
 
 | Bước | Kết quả |
 |---|---|
@@ -287,15 +287,15 @@ Kiểm thử đầu-cuối: [scripts/e2e_user_flow.py](scripts/e2e_user_flow.py)
 
 Người dùng danh mục không thấy SQL (SQL lộ tên bảng/cột nội bộ, giá trị lọc cố định, cách tính), nên phải hiểu API qua mô tả:
 
-- **Bắt buộc để hiện trong danh mục**: tiêu đề (`summary`, khác tên kỹ thuật) và mô tả (`description`, ≥ 30 ký tự: dữ liệu gì, lọc thế nào, một dòng là gì). Server chặn ở hai chỗ: đăng bản mới của API đang hiện (lỗi ở bước `catalog`) và bật "Show in catalog" (400). Wizard Share as API kiểm trước ở bước Publish và nhắc ngay dưới ô Description. API ẩn thì không bắt buộc ([catalog.py](fastapi/app/control/catalog.py) `catalog_problem`, [apis.py](fastapi/app/control/apis.py)).
+- **Bắt buộc để hiện trong danh mục**: tiêu đề (`summary`, khác tên kỹ thuật) và mô tả (`description`, ≥ 30 ký tự: dữ liệu gì, lọc thế nào, một dòng là gì). Server chặn ở hai chỗ: đăng bản mới của API đang hiện (lỗi ở bước `catalog`) và bật "Show in catalog" (400). Wizard Share as API kiểm trước ở bước Publish và nhắc ngay dưới ô Description. API ẩn thì không bắt buộc ([catalog.py](dapi/app/control/catalog.py) `catalog_problem`, [apis.py](dapi/app/control/apis.py)).
 - **API mới mặc định ẩn** (`api.visible DEFAULT false`); wizard bật "Show in the API catalog" sẵn, bỏ tick được.
 - **"How it works" tự sinh từ SQL** (`explain`, sqlglot, ở trang chi tiết danh mục): lọc theo tham số nào (`BETWEEN`, `IN`, so sánh, `(:p IS NULL OR …)` → "chỉ khi truyền `p`"), một dòng là gì (`GROUP BY`), cột tính thế nào (`COUNT(*)`, `SUM(duration_sec)`…), sắp xếp, giới hạn khoảng ngày. Không lộ SQL hay giá trị cố định: literal thành `?`, điều kiện không dùng tham số chỉ đếm số lượng ("Plus N fixed conditions set by the API owner"); `:_after` của phân trang bỏ qua (đã có mục Paging).
-- Xem danh mục như user thường: [scripts/catalog_check.py](scripts/catalog_check.py).
+- Xem danh mục như user thường: [tests/e2e/catalog_check.py](tests/e2e/catalog_check.py).
 - Lưu ý dữ liệu: `ssa_kpi` đếm `COUNT(*)` trên `cdr_daily` (đã tổng hợp, 1 dòng cho mỗi ngày × tỉnh), nên cột `calls` là **số ngày có số liệu**, không phải số cuộc gọi. Mô tả ghi rõ và chỉ sang `province_summary`.
 
 ### Pool kết nối StarRocks
 
-Mỗi worker của Data API giữ một pool cho user chung và một pool cho mỗi user gọi API: kết nối đăng nhập bằng `dapi_runner` rồi `EXECUTE AS` user đó (`STARROCKS_USER_POOL_SIZE`, 4). Pool là `QueuePool` của SQLAlchemy 2.0.58, bản có trong danh mục thư viện của DATALAKE (chỉ phần pool; driver vẫn là mysql-connector, không Engine, không ORM) ([main.py](fastapi/app/main.py), lớp `StarRocks`):
+Mỗi worker của Data API giữ một pool cho user chung và một pool cho mỗi user gọi API: kết nối đăng nhập bằng `dapi_runner` rồi `EXECUTE AS` user đó (`STARROCKS_USER_POOL_SIZE`, 4). Pool là `QueuePool` của SQLAlchemy 2.0.58, bản có trong danh mục thư viện của DATALAKE (chỉ phần pool; driver vẫn là mysql-connector, không Engine, không ORM) ([main.py](dapi/app/main.py), lớp `StarRocks`):
 
 - Kết nối mở khi cần, không mở sẵn. Đủ người mượn thì chờ `STARROCKS_POOL_ACQUIRE_TIMEOUT_SEC` (5 s) rồi trả 503 `BUSY`.
 - LIFO: luôn dùng kết nối vừa trả, kết nối thừa nằm yên.
@@ -318,18 +318,18 @@ Hai giới hạn:
 - `stability` và `sunset` chỉ đổi qua nút Deprecate;
 - sửa SQL ở đây không sửa query gốc trong SSA.
 
-Bộ YAML đang phục vụ nằm trong thư mục `fastapi/dapi-apis/`, bản trước mỗi lần đổi lưu ở `dapi-apis-history/`. Lớp lưu trữ nằm riêng trong `fastapi/app/control/store.py` (`DAPI_API_STORE=dir`), để sau này nối vào Git server của prod.
+Bộ YAML đang phục vụ nằm trong thư mục `var/apis/`, bản trước mỗi lần đổi lưu ở `apis-history/`. Lớp lưu trữ nằm riêng trong `dapi/app/control/store.py` (`DAPI_API_STORE=dir`), để sau này nối vào Git server của prod.
 
 ### Xóa API
 
 Chỉ admin, phải gõ lại tên để xác nhận, có audit (`POST /apis/{name}/delete`, nút Delete trên trang API đã gỡ):
 - chỉ API đã **Retired**. Retire đã ngừng phục vụ và thu mọi quyền gọi, nên lúc xóa không còn ai dùng; API khác trạng thái: 409 "Retire the API before deleting it";
-- xóa định nghĩa, mọi phiên bản và danh sách bảng của API; giữ audit, số liệu gọi cũ và bản YAML backup trong `dapi-apis-history/`;
+- xóa định nghĩa, mọi phiên bản và danh sách bảng của API; giữ audit, số liệu gọi cũ và bản YAML backup trong `apis-history/`;
 - tên và path dùng lại được.
 
 ### Danh tính, quyền đọc, chủ sở hữu
 
-Mục tiêu: một người không được dùng DAPI để mở ra dữ liệu mà chính họ không đọc được. Code ở [fastapi/app/control/access.py](fastapi/app/control/access.py).
+Mục tiêu: một người không được dùng DAPI để mở ra dữ liệu mà chính họ không đọc được. Code ở [dapi/app/control/access.py](dapi/app/control/access.py).
 
 | Lúc | Chạy bằng | Cơ chế |
 | --- | --- | --- |
@@ -341,9 +341,9 @@ Khi đăng bản mới, người đang dùng API được cấp thêm bảng c�
 
 Chủ sở hữu là một **nhóm**, không phải cá nhân. Người đăng chỉ chọn được nhóm mình thuộc, trừ quản trị. Nhóm đó phải đọc được mọi bảng trong SQL. API chưa có chủ nhận nhóm mặc định đầu tiên đọc được dữ liệu (`DAPI_OWNER_GROUP_CANDIDATES`). Chuyển chủ sở hữu dùng `POST /portal/api/apis/{tên}/owner` (nút ở trang API).
 
-Thiết lập ở StarRocks: [starrocks/init/05-dapi-identity.sql](starrocks/init/05-dapi-identity.sql) tạo user JWT (`authentication_jwt`, cần StarRocks ≥ 3.5, giả lập tài khoản riêng của từng người), role `grp_*` theo nhóm LDAP, và các user dịch vụ `dapi_runner`/`dapi_grantor`/`dapi_probe`. Connector/Python chỉ gửi token qua TLS, nên cổng 9030 bật TLS ([starrocks/tls-start.sh](starrocks/tls-start.sh)) và client kiểm cert bằng `STARROCKS_SSL_CA`.
+Thiết lập ở StarRocks: [deploy/starrocks/init/05-dapi-identity.sql](deploy/starrocks/init/05-dapi-identity.sql) tạo user JWT (`authentication_jwt`, cần StarRocks ≥ 3.5, giả lập tài khoản riêng của từng người), role `grp_*` theo nhóm LDAP, và các user dịch vụ `dapi_runner`/`dapi_grantor`/`dapi_probe`. Connector/Python chỉ gửi token qua TLS, nên cổng 9030 bật TLS ([deploy/starrocks/tls-start.sh](deploy/starrocks/tls-start.sh)) và client kiểm cert bằng `STARROCKS_SSL_CA`.
 
-Kiểm bằng [scripts/ssa_sim.py](scripts/ssa_sim.py) (client `ssa-sim` đóng vai SSA, lấy token người dùng rồi gọi control API bằng Bearer):
+Kiểm bằng [tests/e2e/ssa_sim.py](tests/e2e/ssa_sim.py) (client `ssa-sim` đóng vai SSA, lấy token người dùng rồi gọi control API bằng Bearer):
 
 | Kịch bản | Kết quả |
 | --- | --- |
@@ -376,11 +376,11 @@ VPS       ranger-admin (apache/ranger:2.9.0) + ranger-db ◄──────�
 
 | Thành phần | Làm gì |
 | --- | --- |
-| [starrocks/tls-start.sh](starrocks/tls-start.sh) | `STARROCKS_ACCESS_CONTROL=ranger`: ghi `ranger-starrocks-security.xml` (poll `RANGER_POLL_MS`, cache policy trong volume `fe_meta`), `access_control = ranger`, `group_provider = dapi_ldap,dapi_service_groups`, `authentication_chain = native,dapi_jwt` |
-| [starrocks/init/run.sh](starrocks/init/run.sh) | Group provider LDAP, group provider file (user dò quyền `dapi_probe_<nhóm>` thuộc đúng một nhóm), security integration `dapi_jwt`. User JWT native của 05 giữ lại: FE xét native trước integration, `EXECUTE AS` cần user native |
-| [ranger/](ranger/) | Servicedef (bản nhánh main của StarRocks: có `select` cho view/mv, bản 3.5 thiếu), [policy nền](ranger/baseline-policies.json) chuyển 1:1 từ GRANT native, cấu hình cài Ranger Admin |
-| [app/control/ranger_bootstrap.py](fastapi/app/control/ranger_bootstrap.py) (`ranger-init`) | Đồng bộ user/nhóm LDAP sang Ranger thay ranger-usersync (chưa có image chính thức), tạo user Ranger `dapi-control-plane` cho DAPI, tạo policy nền chưa có (không ghi đè bản đã sửa trên UI) |
-| [app/control/access.py](fastapi/app/control/access.py) (`DAPI_ACCESS_BACKEND=ranger`) | Một policy cho mỗi bảng/view, mỗi người dùng một item, mức Override, nhãn `dapi-managed` / `dapi-api:<tên>`; policy impersonate cho `dapi_runner`. Dò quyền nhóm sở hữu bằng `dapi_probe_<nhóm>` |
+| [deploy/starrocks/tls-start.sh](deploy/starrocks/tls-start.sh) | `STARROCKS_ACCESS_CONTROL=ranger`: ghi `ranger-starrocks-security.xml` (poll `RANGER_POLL_MS`, cache policy trong volume `fe_meta`), `access_control = ranger`, `group_provider = dapi_ldap,dapi_service_groups`, `authentication_chain = native,dapi_jwt` |
+| [deploy/starrocks/init/run.sh](deploy/starrocks/init/run.sh) | Group provider LDAP, group provider file (user dò quyền `dapi_probe_<nhóm>` thuộc đúng một nhóm), security integration `dapi_jwt`. User JWT native của 05 giữ lại: FE xét native trước integration, `EXECUTE AS` cần user native |
+| [deploy/ranger/](deploy/ranger/) | Servicedef (bản nhánh main của StarRocks: có `select` cho view/mv, bản 3.5 thiếu), [policy nền](deploy/ranger/baseline-policies.json) chuyển 1:1 từ GRANT native, cấu hình cài Ranger Admin |
+| [app/control/ranger_bootstrap.py](dapi/app/control/ranger_bootstrap.py) (`ranger-init`) | Đồng bộ user/nhóm LDAP sang Ranger thay ranger-usersync (chưa có image chính thức), tạo user Ranger `dapi-control-plane` cho DAPI, tạo policy nền chưa có (không ghi đè bản đã sửa trên UI) |
+| [app/control/access.py](dapi/app/control/access.py) (`DAPI_ACCESS_BACKEND=ranger`) | Một policy cho mỗi bảng/view, mỗi người dùng một item, mức Override, nhãn `dapi-managed` / `dapi-api:<tên>`; policy impersonate cho `dapi_runner`. Dò quyền nhóm sở hữu bằng `dapi_probe_<nhóm>` |
 
 Chạy: thêm `ranger` vào profile của VPS (`scripts/vps.sh` đã có), `sh scripts/vps.sh up`, rồi `sh scripts/vps.sh compose "run --rm ranger-init"`. Ở máy dev đặt `STARROCKS_ACCESS_CONTROL=ranger`, rồi `docker compose up -d --no-deps starrocks starrocks-init`. Đặt `DAPI_ACCESS_BACKEND=ranger` và `DAPI_GRANT_PROPAGATION_SEC=20` rồi redeploy DAPI. Ranger UI: http://localhost:6080 qua tunnel, đăng nhập `admin` / `RANGER_ADMIN_PASSWORD`.
 
@@ -393,9 +393,9 @@ Phát hiện về StarRocks 3.5.15 + Ranger (thử thật, rồi đọc mã ngu�
 - Root bỏ qua Ranger hoàn toàn (`RangerAccessController`): starrocks-init chạy bằng root nên không cần policy.
 
 Phát hiện về Ranger Admin 2.9.0 (image `apache/ranger`):
-- Script mẫu `create-ranger-services.py` trong image đăng nhập bằng mật khẩu cứng `rangerR0cks!`. Mật khẩu khác thì sau vài lần sai, **tài khoản admin bị khóa**. Đã đè bằng [bản rỗng](ranger/create-ranger-services.py).
+- Script mẫu `create-ranger-services.py` trong image đăng nhập bằng mật khẩu cứng `rangerR0cks!`. Mật khẩu khác thì sau vài lần sai, **tài khoản admin bị khóa**. Đã đè bằng [bản rỗng](deploy/ranger/create-ranger-services.py).
 - Script setup in toàn bộ biến môi trường, gồm mật khẩu, ra `docker logs`. Đọc log thì lọc `declare`.
-- Plugin của FE tải policy không xác thực, trừ khi có Kerberos. Ranger mặc định chặn, nên bật `ranger.admin.allow.unauthenticated.download.access` qua [ranger-start.sh](ranger/ranger-start.sh); khóa này chỉ mở các endpoint download. Production: Kerberos, hoặc chỉ cho FE tới cổng 6080.
+- Plugin của FE tải policy không xác thực, trừ khi có Kerberos. Ranger mặc định chặn, nên bật `ranger.admin.allow.unauthenticated.download.access` qua [ranger-start.sh](deploy/ranger/ranger-start.sh); khóa này chỉ mở các endpoint download. Production: Kerberos, hoặc chỉ cho FE tới cổng 6080.
 - Không cho hai policy cùng resource cùng mức ưu tiên (lỗi 3010), kể cả với policy mặc định `all - system`. `policyPriority` có trong chữ ký, nên policy DAPI ở mức Override.
 - `firstName` của user không nhận dấu tiếng Việt; tạo user qua `/service/xusers/users` bỏ qua `groupIdList`, phải gắn nhóm qua `/service/xusers/groupusers`.
 
@@ -404,7 +404,7 @@ Phát hiện về Ranger Admin 2.9.0 (image `apache/ranger`):
 | | Fusio 7.2.1 | Data API Platform |
 | --- | --- | --- |
 | Đếm hạn mức | `COUNT(*)` trên `fusio_log` theo user mỗi request, rồi mới `INSERT` log: không nguyên tử, `Retry-After` luôn 900 s. Đo 08/12, hạn mức 10: gọi dồn qua netserve thì 12 qua, gọi thẳng thì tới 37/50 qua | Bộ đếm trong Redis, một Lua script nguyên tử; burst đo đúng |
-| Chi phí kiểm hạn mức | Tăng theo số dòng log trong cửa sổ, MySQL có lúc chọn sai index và quét cả bảng. 50 kết nối: 415 req/s khi gần như không đếm, 177 req/s với ~39k dòng/giờ, **1,7 req/s** với 1M dòng/ngày (chi tiết: mục 9 của [file so sánh](So%20s%C3%A1nh%20Fusio%20v%C3%A0%20Data%20API%20Platform%20(FastAPI).md), script [loadtest/fusio/](loadtest/fusio/)) | Không phụ thuộc lịch sử; chưa đo dưới tải |
+| Chi phí kiểm hạn mức | Tăng theo số dòng log trong cửa sổ, MySQL có lúc chọn sai index và quét cả bảng. 50 kết nối: 415 req/s khi gần như không đếm, 177 req/s với ~39k dòng/giờ, **1,7 req/s** với 1M dòng/ngày (chi tiết: mục 9 của [file so sánh](docs/So%20s%C3%A1nh%20Fusio%20v%C3%A0%20Data%20API%20Platform%20%28FastAPI%29.md), script `loadtest/fusio/` (đã xóa cùng Fusio)) | Không phụ thuộc lịch sử; chưa đo dưới tải |
 | Vượt hạn mức | 4xx tính vào firewall, đủ ngưỡng thì chặn IP 5 phút (đã gặp: 400 "Your IP has sent to many requests") | 429 + `Retry-After`, không khóa IP; dò secret chỉ bị chặn ở `/oauth/token` (nginx 30/phút/IP) |
 | Hạn token / thu hồi | `P2D` cố định trong image; khóa app/cắt scope có hiệu lực ngay (đã kiểm 07/12) | 5 phút; thu hồi client / đổi secret có hiệu lực ngay |
 | Phân quyền API | Scope, phải tự siết (xóa connection System, vá UI, trigger che token trong log) | Theo người dùng × API qua phiếu yêu cầu, admin duyệt; quyền dữ liệu là policy Ranger của chính người gọi |
@@ -467,26 +467,29 @@ Chưa kiểm được:
 ## Cấu trúc
 
 ```
-docker-compose.yml          toàn bộ stack; docker-compose.vps.yml: phần chạy trên VPS
-.env / .env.example         profile đang chọn, mật khẩu, cổng, phiên bản
-conf/hadoop, conf/hive      cấu hình HDFS client + Hive Metastore
-conf/keycloak/realm-poc.json  realm poc: LDAP federation + mapper, nhóm, client etl-job / lab-cli
-conf/netserve/nginx.conf    proxy TLS: 8443 -> keycloak, 9443 -> DAPI
-conf/openmetadata/          cấu hình ingestion (om-ingest)
-starrocks/init/             Iceberg catalog/bảng, seed, view api_views, user
-ldap/                       image OpenLDAP (Alpine) + entrypoint.sh: cấu hình cn=config, dữ liệu mẫu
-ranger/                     service def StarRocks + policy nền cho Ranger
-tls/gen-pki.sh, tls/ca.crt  job pki-init: CA nội bộ + cert netserve; ca.crt phát cho bên gọi (cũng ở https://netserve/ca.crt)
-fastapi/app/main.py         data plane: nạp YAML, sinh endpoint, phân trang, xuất file
-fastapi/app/guard.py        JWT + chính sách + hạn mức (AUTH_MODE=jwt)
-fastapi/app/export*.py      job xuất file (hàng đợi Redis) + worker
-fastapi/app/apitools.py     kiểm spec, phân tích SQL, chạy thử (portal dùng)
-fastapi/app/control/        portal + control plane (SSO, soạn/đăng API, danh mục, phiếu yêu cầu, quyền gọi, client, audit, usage); ui/ là giao diện
-fastapi/dapi-apis/          bộ API đang phục vụ (portal ghi, dapi-api đọc); dapi-apis-history/ bản trước
-scripts/dapi_keycloak_setup.py  job dapi-keycloak-init: client dapi-portal, dapi-control, scope dapi-api-audience
-scripts/dapi_redeploy.sh    build lại image và tạo lại dapi-api, dapi-portal, dapi-export-worker
-scripts/vps.sh              đồng bộ/chạy stack trên VPS, tunnel tới StarRocks local
-scripts/e2e_*.py, catalog_check.py, ssa_sim.py  kiểm thử đầu-cuối luồng người dùng
-partner/dapi_client.py      client mẫu: cache token, 401 xin lại, 429 chờ Retry-After
-bench/                      đo tải, ngưỡng response, xuất file (bench/RESULTS.md)
+docker-compose.yml              toàn bộ stack; docker-compose.vps.yml: phần chạy trên VPS
+.env.example                    mẫu .env: profile, mật khẩu, cổng, phiên bản
+dapi/                           mã nguồn DAPI (một image cho dapi-api, dapi-portal, dapi-export-worker, ranger-init)
+  app/main.py                   data plane: nạp YAML, sinh endpoint, phân trang, xuất file
+  app/guard.py                  JWT + chính sách + hạn mức (AUTH_MODE=jwt)
+  app/export.py, export_worker.py   job xuất file (hàng đợi Redis) + worker
+  app/apitools.py               kiểm spec, phân tích SQL, chạy thử (portal dùng)
+  app/control/                  portal + control plane (SSO, soạn/đăng API, danh mục, phiếu yêu cầu, quyền gọi, client, audit, usage); ui/ là giao diện
+deploy/                         cấu hình hạ tầng, mount vào container
+  hadoop/, hive/                HDFS client + Hive Metastore
+  starrocks/                    tls-start.sh; init/: Iceberg catalog/bảng, seed, view api_views, user
+  keycloak/realm-poc.json       realm poc: LDAP federation + mapper, nhóm, client
+  ldap/                         image OpenLDAP (Alpine) + entrypoint.sh: cấu hình cn=config, dữ liệu mẫu
+  ranger/                       service def StarRocks + policy nền
+  netserve/nginx.conf           proxy TLS: 8443 -> keycloak, 9443 -> DAPI
+  tls/gen-pki.sh                job pki-init: CA nội bộ + cert netserve; ca.crt chép ra đây (không đưa vào git)
+  openmetadata/                 cấu hình ingestion (om-ingest)
+var/                            dữ liệu lúc chạy, không đưa vào git
+  apis/                         bộ API đang phục vụ (portal ghi, dapi-api đọc)
+  apis-history/                 bản trước mỗi lần đổi
+scripts/                        vps.sh (đồng bộ/chạy trên VPS, tunnel), dapi_redeploy.sh, dapi_keycloak_setup.py
+tests/e2e/                      kiểm thử đầu-cuối luồng người dùng (chạy trong mạng của stack)
+examples/partner_client.py      client mẫu: cache token, 401 xin lại, 429 chờ Retry-After
+bench/                          đo tải, ngưỡng response, xuất file (bench/RESULTS.md)
+docs/                           tài liệu PoC, so sánh Fusio, báo cáo (reports/), ghi chú nghiên cứu
 ```

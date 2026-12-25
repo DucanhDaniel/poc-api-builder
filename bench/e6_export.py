@@ -1,6 +1,6 @@
 """E6: tải của luồng xuất file (?disposition=export). Chạy trên máy host, chỉ dùng thư viện chuẩn.
 
-Cần: docker build -t poc-data-api/fastapi:bench ./fastapi
+Cần: docker build -t poc-data-api/dapi:bench ./dapi
       BENCH_EXPORT=true docker compose -f bench/docker-compose.bench.yml --profile export up -d
 
   python bench/e6_export.py a            # một job mỗi lần: thời gian từng bước theo cỡ kết quả (K=4)

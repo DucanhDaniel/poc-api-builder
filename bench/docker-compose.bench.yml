@@ -2,14 +2,14 @@
 # (StarRocks local phải đang chạy). Cùng image/code với dapi-api nhưng: bỏ guard (đo đường dữ liệu, không đo xác
 # thực), tắt cache, đặt giới hạn RAM/CPU như một pod.
 #
-#   docker build -t poc-data-api/fastapi:bench ./fastapi
+#   docker build -t poc-data-api/dapi:bench ./dapi
 #   docker compose -f bench/docker-compose.bench.yml up -d          # BENCH_MEM / BENCH_CPUS / BENCH_WORKERS để đổi
 #   python bench/run.py e1 e2 e3 e4
 name: poc-bench
 
 services:
   dapi-bench:
-    image: poc-data-api/fastapi:bench
+    image: poc-data-api/dapi:bench
     container_name: poc-dapi-bench
     restart: "no"                       # bị OOM thì dừng hẳn, để bench thấy và ghi lại
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080", "--workers", "${BENCH_WORKERS:-1}"]
@@ -45,7 +45,7 @@ services:
     ports:
       - "127.0.0.1:18080:8080"
     volumes:
-      - ../fastapi/app:/app/app:ro      # code hiện tại, không phải build lại sau mỗi lần sửa
+      - ../dapi/app:/app/app:ro      # code hiện tại, không phải build lại sau mỗi lần sửa
       - ./apis:/app/apis:ro
     networks: [poc]
 
@@ -61,7 +61,7 @@ services:
   # Worker export như dapi-export-worker nhưng chạy bằng root (bảng bench.* không có policy Ranger cho user khác):
   # đo chi phí CTAS + INSERT INTO FILES, không đo kiểm quyền. EXPORT_WORKER_CONCURRENCY = số job chạy cùng lúc.
   export-worker:
-    image: poc-data-api/fastapi:bench
+    image: poc-data-api/dapi:bench
     container_name: poc-bench-export-worker
     restart: "no"
     command: ["python", "-m", "app.export_worker"]
@@ -77,7 +77,7 @@ services:
       EXPORT_WORKER_CONCURRENCY: ${BENCH_EXPORT_CONCURRENCY:-4}
       LOG_LEVEL: INFO
     volumes:
-      - ${BENCH_EXPORT_CODE:-../fastapi/app}:/app/app:ro   # đổi để so worker khác (bench/e7_fair_cancel.py)
+      - ${BENCH_EXPORT_CODE:-../dapi/app}:/app/app:ro   # đổi để so worker khác (bench/e7_fair_cancel.py)
     networks: [poc]
     profiles: [export]
 

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Dev với VPS: sửa code ở máy này, đẩy lên VPS, chạy Docker Compose trên VPS (trừ StarRocks: xem "Tách đôi" bên dưới).
 #
-#   sh scripts/vps.sh sync [--with-apis]   đẩy code (bỏ .git, .env, .backup, reports; mặc định bỏ cả fastapi/dapi-apis*
+#   sh scripts/vps.sh sync [--with-apis]   đẩy code (bỏ .git, .env, .backup, docs; mặc định bỏ cả var/apis*
 #                                          vì portal trên VPS ghi các file đó khi đăng API)
 #   sh scripts/vps.sh env                  đẩy .env (bỏ VPS_*, thêm giá trị riêng của VPS ở cuối)
 #   sh scripts/vps.sh compose <tham số>    docker compose trên VPS, vd: compose --profile dapi ps
@@ -39,12 +39,12 @@ DAPI_S3_ENDPOINT_FOR_STARROCKS=http://host.docker.internal:19900'
 VPS_SERVICES='sr-relay openldap keycloak-db keycloak pki-init netserve redis ranger-db ranger-admin dapi-db dapi-redis minio minio-init dapi-api dapi-portal dapi-export-worker'
 
 sync_code() {
-  excl="--exclude=./.git --exclude=./.env --exclude=./.backup --exclude=./reports --exclude=*/__pycache__"
-  [ "${1:-}" = "--with-apis" ] || excl="$excl --exclude=./fastapi/dapi-apis --exclude=./fastapi/dapi-apis-history"
+  excl="--exclude=./.git --exclude=./.env --exclude=./.backup --exclude=./docs --exclude=*/__pycache__"
+  [ "${1:-}" = "--with-apis" ] || excl="$excl --exclude=./var/apis --exclude=./var/apis-history"
   # shellcheck disable=SC2086
   # dapi-portal chạy bằng user nobody: bind mount trên Linux phải cho nobody ghi được (Docker Desktop thì không cần)
-  tar czf - $excl . | $SSH "$TARGET" "mkdir -p $DIR && tar xzf - -C $DIR && cd $DIR && mkdir -p fastapi/dapi-apis \
-    fastapi/dapi-apis-history && chmod 0777 fastapi/dapi-apis fastapi/dapi-apis-history"
+  tar czf - $excl . | $SSH "$TARGET" "mkdir -p $DIR && tar xzf - -C $DIR && cd $DIR && mkdir -p var/apis \
+    var/apis-history && chmod 0777 var/apis var/apis-history"
   echo "[vps] đã đẩy code lên $TARGET:~/$DIR"
 }
 

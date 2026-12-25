@@ -6,7 +6,7 @@ qua HTTP được với nhiều người):
     -e EXPORT_REDIS_URL=redis://poc-bench-redis:6379/0 -e EXPORT_S3_ENDPOINT=http://poc-bench-minio:9000 \
     -e EXPORT_S3_ACCESS_KEY=benchadmin -e EXPORT_S3_SECRET_KEY=benchadmin-secret -e EXPORT_ENABLED=true \
     -e API_DIR=/b -e STARROCKS_HOST=starrocks -e STARROCKS_USER=root \
-    -v <mã>:/app/app:ro -v ./bench/apis:/b:ro -v ./bench:/bench poc-data-api/fastapi:bench \
+    -v <mã>:/app/app:ro -v ./bench/apis:/b:ro -v ./bench:/bench poc-data-api/dapi:bench \
     python -X utf8 /bench/e7_fair_cancel.py fair <nhãn>      # hoặc: cancel
 
 fair:   3 người (a, b, c) mỗi người 3 job nặng, 2 giây sau người d xin 1 job nhỏ. Đo d chờ bao lâu.

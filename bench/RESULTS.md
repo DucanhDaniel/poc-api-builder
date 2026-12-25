@@ -161,7 +161,7 @@ Pod lớn hơn thì tính lại theo cùng công thức:
 - RAM cần tăng theo số request lớn chạy cùng lúc.
 - CPU tăng theo số process FastAPI, vì mỗi process chỉ dùng được khoảng 1 CPU.
 
-## 6. Runtime xử lý một response như thế nào ([main.py](../fastapi/app/main.py))
+## 6. Runtime xử lý một response như thế nào ([main.py](../dapi/app/main.py))
 
 1. **Nhận dữ liệu từ StarRocks theo lô 1 000 dòng, các request xếp hàng lần lượt.** Nếu không xếp hàng, nhiều request
    cùng nhận dữ liệu sẽ giành nhau và tất cả cùng chậm, xem phụ lục.
@@ -195,7 +195,7 @@ Pod lớn hơn thì tính lại theo cùng công thức:
 
 ## 8. Ngân sách response (thử nghiệm)
 
-**Cách hoạt động** ([main.py](../fastapi/app/main.py), hàm `plan_page`):
+**Cách hoạt động** ([main.py](../dapi/app/main.py), hàm `plan_page`):
 
 1. Mỗi process có **ngân sách 130 MB JSON** cho các trang đang dựng cùng lúc. Con số này lấy từ mục 5: khoảng 650 MB RAM
    chia cho hệ số 5.
@@ -382,7 +382,7 @@ khoản nào thì tài khoản đó xuất được. Vì vậy chỉ nên cấp 
 - Tên gồm người gọi, API và mã job, ví dụ `cuong.le@kpi_daily@8b715405...`: nhìn vào là biết của ai, API nào, và Ranger
   phân quyền được theo tên (dưới đây).
 - Phân cách bằng `@` vì tên user không bao giờ chứa `@` (DAPI chỉ nhận uid dạng `USERNAME_RE` trong
-  [main.py](../fastapi/app/main.py)). Nếu dùng `__` thì quyền của user `a` (mẫu `a__*`) sẽ khớp cả bảng của user `a__b`.
+  [main.py](../dapi/app/main.py)). Nếu dùng `__` thì quyền của user `a` (mẫu `a__*`) sẽ khớp cả bảng của user `a__b`.
 
 **BigQuery xử lý bảng tạm thế nào:** mỗi query ghi kết quả vào một bảng tạm riêng trong một dataset ẩn của chính người
 chạy, tên ngẫu nhiên, sống khoảng 24 giờ. Chỉ người chạy query đọc được bảng đó, và không chia sẻ được cho ai khác. Các
@@ -515,7 +515,7 @@ SSA có trang **My Exports** (tạo job bằng form, xem trạng thái, tải fi
    file; MinIO không mở ra ngoài.
 
 Quyền Ranger là 4 policy nền mới (`nen: dapi_tmp - …`, `nen: exporter - INSERT INTO FILES` trong
-[baseline-policies.json](../ranger/baseline-policies.json)), đúng như đã thử ở mục 9.
+[baseline-policies.json](../deploy/ranger/baseline-policies.json)), đúng như đã thử ở mục 9.
 
 ### Ba lỗi của StarRocks gặp khi làm, đã né trong worker
 
@@ -534,7 +534,7 @@ Hai điểm cần ghi trong tài liệu API:
 
 ### Chạy thật trên stack (VPS + StarRocks local, Ranger)
 
-[scripts/e2e_export.py](../scripts/e2e_export.py), người dùng `cuong.le`, client thật qua netserve: **14/14 bước đúng**.
+[tests/e2e/e2e_export.py](../tests/e2e/e2e_export.py), người dùng `cuong.le`, client thật qua netserve: **14/14 bước đúng**.
 - File CSV 310 dòng trùng từng dòng với kết quả gọi thẳng cùng tham số.
 - `wait_timeout=0` trả `202` + `Location`; hỏi lại thì `SUCCEEDED`; tải parquet được.
 - Job lạ trả `404`, không có token trả `401`. Bảng tạm đã bị xóa sau mỗi job.

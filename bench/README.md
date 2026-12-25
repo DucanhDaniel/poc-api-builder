@@ -7,7 +7,7 @@ pod. Kết quả và kết luận: [RESULTS.md](RESULTS.md).
 
 | Thành phần | Thiết lập |
 |---|---|
-| Runtime | `poc-dapi-bench`: cùng code `fastapi/app` với `dapi-api` (mount thẳng), **bỏ guard** (đo đường dữ liệu, không đo xác thực), **tắt cache** |
+| Runtime | `poc-dapi-bench`: cùng code `dapi/app` với `dapi-api` (mount thẳng), **bỏ guard** (đo đường dữ liệu, không đo xác thực), **tắt cache** |
 | Giới hạn như một pod | `BENCH_MEM` (mặc định `1g`, không swap), `BENCH_CPUS` (mặc định `1`), `BENCH_WORKERS` (mặc định `1`) |
 | StarRocks | Container `poc-starrocks` local (3.5.15), cùng mạng Docker với runtime: không đi qua tunnel VPS |
 | Dữ liệu | `bench.narrow`: 2 triệu dòng × 5 cột. `bench.wide`: 500k dòng × 50 cột (10 int, 10 double, 5 date, 5 datetime, 15 chuỗi 8–20 ký tự, 4 chuỗi 128 ký tự). Bảng nội bộ để thời gian StarRocks nhỏ, tách được chi phí phía FastAPI |
@@ -24,7 +24,7 @@ docker exec -i poc-starrocks mysql -uroot -h 127.0.0.1 -P 9030 < bench/sql/01-be
 docker exec -i poc-starrocks mysql -uroot -h 127.0.0.1 -P 9030 < bench/sql/02-bench-types.sql   # kiểu khó, cho golden
 
 # 2. Runtime
-docker build -t poc-data-api/fastapi:bench ./fastapi
+docker build -t poc-data-api/dapi:bench ./dapi
 docker compose -f bench/docker-compose.bench.yml up -d
 # đổi giới hạn: BENCH_MEM=2g BENCH_CPUS=2 BENCH_WORKERS=2 docker compose -f bench/docker-compose.bench.yml up -d
 
@@ -58,7 +58,7 @@ python bench/e6_export.py a                      # một job, theo cỡ kết qu
 python bench/e6_export.py b --k 1,4,8,16         # 48 job nhỏ cùng lúc + độ trễ gọi thẳng
 python bench/e6_export.py c --k 4,8              # 8 job lớn cùng lúc
 python bench/e6_export.py d --dl 1,4,8,16        # tải file 97 MB qua pod
-# Luồng thật qua netserve (trên VPS): scripts/e2e_export.py
+# Luồng thật qua netserve (trên VPS): tests/e2e/e2e_export.py
 
 # Nguyên nhân chặng fetch chậm khi đồng thời: luồng vs process, prepared vs text, các cách chữa
 docker exec -i poc-dapi-bench python - < bench/fetch_probe.py          # nguyên nhân

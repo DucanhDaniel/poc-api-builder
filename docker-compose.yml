@@ -33,7 +33,7 @@ volumes:
   starrocks_be_storage:
   ldap_data:         # cấu hình cn=config + dữ liệu OpenLDAP (xóa volume = nạp lại dữ liệu mẫu)
   keycloak_db:       # Postgres của Keycloak (realm, client, user đã import từ LDAP, session)
-  pki:               # CA riêng + cert netserve; khóa riêng chỉ nằm ở đây (ca.crt chép ra ./tls/ca.crt)
+  pki:               # CA riêng + cert netserve; khóa riêng chỉ nằm ở đây (ca.crt chép ra ./deploy/tls/ca.crt)
   dapi_db:            # Postgres của Data API Platform: API + phiên bản, hệ thống kết nối, audit, usage
   dapi_redis:         # chính sách truy cập + bộ đếm hạn mức (AOF, không bao giờ evict)
   dapi_minio:         # file kết quả export (tự xóa sau 1 ngày, luật lifecycle do minio-init đặt)
@@ -113,8 +113,8 @@ services:
     environment:
       HIVE_METASTORE_DB_PASSWORD: ${HIVE_METASTORE_DB_PASSWORD:?Thiếu HIVE_METASTORE_DB_PASSWORD trong .env}
     volumes:
-      - ./conf/hive/hive-site.xml:/opt/hive/conf/hive-site.xml:ro
-      - ./conf/hive/init-metastore-schema.sh:/opt/hive-init/init-metastore-schema.sh:ro
+      - ./deploy/hive/hive-site.xml:/opt/hive/conf/hive-site.xml:ro
+      - ./deploy/hive/init-metastore-schema.sh:/opt/hive-init/init-metastore-schema.sh:ro
     networks:
       - poc-net
 
@@ -141,9 +141,9 @@ services:
     ports:
       - "127.0.0.1:${HIVE_METASTORE_PORT:-9083}:9083"
     volumes:
-      - ./conf/hive/hive-site.xml:/opt/hive/conf/hive-site.xml:ro
-      - ./conf/hadoop/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
-      - ./conf/hadoop/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
+      - ./deploy/hive/hive-site.xml:/opt/hive/conf/hive-site.xml:ro
+      - ./deploy/hadoop/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
+      - ./deploy/hadoop/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
     networks:
       poc-net:
         aliases: [hive-metastore]
@@ -173,7 +173,7 @@ services:
     volumes:
       - starrocks_fe_meta:/data/deploy/starrocks/fe/meta
       - starrocks_be_storage:/data/deploy/starrocks/be/storage
-      - ./starrocks/tls-start.sh:/tls-start.sh:ro
+      - ./deploy/starrocks/tls-start.sh:/tls-start.sh:ro
       - pki:/pki:ro
     healthcheck:
       test: ["CMD-SHELL", "mysql -uroot -h127.0.0.1 -P9030 -e 'SHOW BACKENDS\\G' | grep -q 'Alive: true'"]
@@ -212,7 +212,7 @@ services:
       SR_LDAP_URL: ${SR_LDAP_URL:-ldap://host.docker.internal:1389}
       LDAP_BIND_PASSWORD: ${LDAP_KEYCLOAK_BIND_PASSWORD:-}
     volumes:
-      - ./starrocks/init:/init:ro
+      - ./deploy/starrocks/init:/init:ro
     depends_on:
       starrocks:
         condition: service_healthy
@@ -255,7 +255,7 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
-      - ./conf/openmetadata:/config:ro
+      - ./deploy/openmetadata:/config:ro
     networks:
       - poc-net
 
@@ -272,7 +272,7 @@ services:
   openldap:
     profiles: ["sso"]
     build:
-      context: ./ldap
+      context: ./deploy/ldap
       args:
         ALPINE_VERSION: ${ALPINE_VERSION:-3.25}
     image: poc-data-api/openldap:local
@@ -320,7 +320,7 @@ services:
     networks:
       - poc-net
 
-  # Realm "poc" nạp từ conf/keycloak/realm-poc.json ở lần chạy đầu (realm đã có thì bỏ qua: sửa file JSON
+  # Realm "poc" nạp từ deploy/keycloak/realm-poc.json ở lần chạy đầu (realm đã có thì bỏ qua: sửa file JSON
   # không tự áp dụng, phải xóa realm hoặc volume keycloak_db). ${...} trong file JSON lấy từ environment bên dưới.
   keycloak:
     profiles: ["sso"]
@@ -353,7 +353,7 @@ services:
       LDAP_KEYCLOAK_BIND_PASSWORD: ${LDAP_KEYCLOAK_BIND_PASSWORD:?Thiếu LDAP_KEYCLOAK_BIND_PASSWORD trong .env}
       KEYCLOAK_ETL_CLIENT_SECRET: ${KEYCLOAK_ETL_CLIENT_SECRET:?Thiếu KEYCLOAK_ETL_CLIENT_SECRET trong .env}
     volumes:
-      - ./conf/keycloak/realm-poc.json:/opt/keycloak/data/import/realm-poc.json:ro
+      - ./deploy/keycloak/realm-poc.json:/opt/keycloak/data/import/realm-poc.json:ro
     ports:
       - "127.0.0.1:${KEYCLOAK_PORT:-8180}:8080"   # chỉ để debug; admin console qua ${KEYCLOAK_PUBLIC_URL}/admin/
     # Không dùng /health/ready: nó báo UP khi Keycloak còn đang import realm (request lúc đó bị 503).
@@ -417,8 +417,8 @@ services:
   # Data plane: cùng image FastAPI, bật guard (AUTH_MODE=jwt). Không mở cổng host: chỉ đi qua netserve.
   dapi-api:
     profiles: ["dapi"]
-    build: ./fastapi
-    image: poc-data-api/fastapi:local
+    build: ./dapi
+    image: poc-data-api/dapi:local
     container_name: poc-dapi-api
     restart: unless-stopped
     depends_on:
@@ -465,8 +465,8 @@ services:
       EXPORT_S3_ACCESS_KEY: dapi-export
       EXPORT_S3_SECRET_KEY: ${DAPI_S3_SECRET_KEY:?Thiếu DAPI_S3_SECRET_KEY trong .env}
     volumes:
-      - ./fastapi/dapi-apis:/app/apis:ro          # portal là nơi duy nhất ghi
-      - ./tls/ca.crt:/ca/ca.crt:ro
+      - ./var/apis:/app/apis:ro          # portal là nơi duy nhất ghi
+      - ./deploy/tls/ca.crt:/ca/ca.crt:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
       interval: 10s
@@ -479,8 +479,8 @@ services:
   # Control plane + portal. Một worker: các vòng nền (đồng bộ chính sách, đọc usage, health check) chạy một bản.
   dapi-portal:
     profiles: ["dapi"]
-    build: ./fastapi
-    image: poc-data-api/fastapi:local
+    build: ./dapi
+    image: poc-data-api/dapi:local
     container_name: poc-dapi-portal
     restart: unless-stopped
     command: ["uvicorn", "app.control.app:app", "--host", "0.0.0.0", "--port", "8095", "--workers", "1", "--proxy-headers", "--forwarded-allow-ips", "127.0.0.1"]
@@ -534,9 +534,9 @@ services:
       EXPORT_S3_ACCESS_KEY: dapi-export
       EXPORT_S3_SECRET_KEY: ${DAPI_S3_SECRET_KEY:?Thiếu DAPI_S3_SECRET_KEY trong .env}
     volumes:
-      - ./fastapi/dapi-apis:/app/apis             # ghi được: bộ API đang phục vụ
-      - ./fastapi/dapi-apis-history:/app/apis-history
-      - ./tls/ca.crt:/ca/ca.crt:ro
+      - ./var/apis:/app/apis             # ghi được: bộ API đang phục vụ
+      - ./var/apis-history:/app/apis-history
+      - ./deploy/tls/ca.crt:/ca/ca.crt:ro
     ports:
       - "127.0.0.1:${DAPI_PORTAL_PORT:-8095}:8095"   # http://localhost:8095/portal/  (chỉ máy nội bộ)
     healthcheck:
@@ -555,8 +555,8 @@ services:
   # Không nhận request HTTP. Số job chạy cùng lúc của cả cụm = số bản × EXPORT_WORKER_CONCURRENCY (bench, E6).
   dapi-export-worker:
     profiles: ["dapi"]
-    build: ./fastapi
-    image: poc-data-api/fastapi:local
+    build: ./dapi
+    image: poc-data-api/dapi:local
     container_name: poc-dapi-export-worker
     restart: unless-stopped
     command: ["python", "-m", "app.export_worker"]
@@ -586,7 +586,7 @@ services:
       EXPORT_S3_SECRET_KEY: ${DAPI_S3_SECRET_KEY:?Thiếu DAPI_S3_SECRET_KEY trong .env}
       LOG_LEVEL: INFO
     volumes:
-      - ./tls/ca.crt:/ca/ca.crt:ro
+      - ./deploy/tls/ca.crt:/ca/ca.crt:ro
     networks:
       - poc-net
 
@@ -678,8 +678,8 @@ services:
       API_PATH: ${DAPI_CLIENT_API_PATH:-/v1/kpi/daily}
       API_QUERY: ${DAPI_CLIENT_API_QUERY:-}
     volumes:
-      - ./partner/dapi_client.py:/app/dapi_client.py:ro
-      - ./tls/ca.crt:/ca/ca.crt:ro
+      - ./examples/partner_client.py:/app/dapi_client.py:ro
+      - ./deploy/tls/ca.crt:/ca/ca.crt:ro
     networks:
       - partner-net
 
@@ -701,8 +701,8 @@ services:
       TLS_HOSTNAME: netserve
     volumes:
       - pki:/pki
-      - ./tls/gen-pki.sh:/gen-pki.sh:ro
-      - ./tls:/out                 # chỉ ca.crt (public) được chép ra đây
+      - ./deploy/tls/gen-pki.sh:/gen-pki.sh:ro
+      - ./deploy/tls:/out                 # chỉ ca.crt (public) được chép ra đây
 
   netserve:
     profiles: ["netserve"]
@@ -713,7 +713,7 @@ services:
       pki-init:
         condition: service_completed_successfully
     volumes:
-      - ./conf/netserve/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./deploy/netserve/nginx.conf:/etc/nginx/nginx.conf:ro
       - pki:/pki:ro
     ports:
       # Máy host đóng vai máy của DE: cần dòng "127.0.0.1 netserve" trong file hosts
@@ -759,7 +759,7 @@ services:
     image: apache/ranger:${RANGER_VERSION:-2.9.0}
     container_name: poc-ranger-admin
     hostname: ranger-admin
-    # ranger.sh gốc + bật tải policy không cần Kerberos (xem ranger/ranger-start.sh)
+    # ranger.sh gốc + bật tải policy không cần Kerberos (xem deploy/ranger/ranger-start.sh)
     entrypoint: ["/bin/bash", "/ranger-start.sh"]
     restart: unless-stopped
     depends_on:
@@ -772,9 +772,9 @@ services:
       # ranger.sh của image dùng chung giá trị này cho mật khẩu DB và mật khẩu user admin/keyadmin/usersync
       RANGER_DB_PASSWORD: ${RANGER_ADMIN_PASSWORD:?Thiếu RANGER_ADMIN_PASSWORD trong .env}
     volumes:
-      - ./ranger/admin-install.properties:/home/ranger/scripts/ranger-admin-install.properties:ro
-      - ./ranger/create-ranger-services.py:/home/ranger/scripts/create-ranger-services.py:ro
-      - ./ranger/ranger-start.sh:/ranger-start.sh:ro
+      - ./deploy/ranger/admin-install.properties:/home/ranger/scripts/ranger-admin-install.properties:ro
+      - ./deploy/ranger/create-ranger-services.py:/home/ranger/scripts/create-ranger-services.py:ro
+      - ./deploy/ranger/ranger-start.sh:/ranger-start.sh:ro
     ports:
       - "127.0.0.1:${RANGER_PORT:-6080}:6080"   # UI + REST. FE StarRocks ở máy dev tới qua ssh -L (scripts/vps.sh tunnel)
     healthcheck:
@@ -787,10 +787,10 @@ services:
       - poc-net
 
   # Một lần (chạy lại được): nạp servicedef + dịch vụ "starrocks", đồng bộ user/nhóm LDAP sang Ranger (thay
-  # ranger-usersync ở PoC), tạo user Ranger cho DAPI và các policy nền (chuyển từ GRANT native trong starrocks/init).
+  # ranger-usersync ở PoC), tạo user Ranger cho DAPI và các policy nền (chuyển từ GRANT native trong deploy/starrocks/init).
   ranger-init:
     profiles: ["ranger"]
-    image: poc-data-api/fastapi:local
+    image: poc-data-api/dapi:local
     container_name: poc-ranger-init
     restart: "no"
     command: ["python", "-m", "app.control.ranger_bootstrap"]
@@ -806,8 +806,8 @@ services:
       LDAP_BIND_DN: cn=svc-keycloak,ou=services,dc=poc,dc=local
       LDAP_BIND_PASSWORD: ${LDAP_KEYCLOAK_BIND_PASSWORD:?Thiếu LDAP_KEYCLOAK_BIND_PASSWORD trong .env}
     volumes:
-      - ./ranger/ranger-servicedef-starrocks.json:/ranger/ranger-servicedef-starrocks.json:ro
-      - ./ranger/baseline-policies.json:/ranger/baseline-policies.json:ro
+      - ./deploy/ranger/ranger-servicedef-starrocks.json:/ranger/ranger-servicedef-starrocks.json:ro
+      - ./deploy/ranger/baseline-policies.json:/ranger/baseline-policies.json:ro
     networks:
       - poc-net
 
