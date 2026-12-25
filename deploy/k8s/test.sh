@@ -49,7 +49,8 @@ case "${1:-}" in
     done ;;
   watch)
     while true; do
-      printf '%s  ' "$(date +%T)"; $K get hpa dapi-api --no-headers | awk '{print "HPA cpu=" $3 " pods=" $6}'
+      printf '%s  HPA ' "$(date +%T)"
+      $K get hpa dapi-api -o jsonpath='cpu={.status.currentMetrics[0].resource.current.averageUtilization}% pods={.status.currentReplicas} -> {.status.desiredReplicas}{"\n"}'
       $K top pods -l app=dapi-api --no-headers 2>/dev/null | sed 's/^/    /'
       sleep 15
     done ;;
