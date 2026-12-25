@@ -6,10 +6,11 @@
 #   sh deploy/k8s/up.sh down            xóa namespace dapi, gỡ minikube khỏi mạng compose, tắt minikube
 #
 # PROJECT = thư mục stack compose: lấy .env, var/apis (bộ API, thành ConfigMap), deploy/tls/ca.crt.
-# Minikube (driver docker) được nối vào mạng compose để pod tới được Keycloak, MinIO. StarRocks: relay riêng
-# poc-sr-relay-k8s nghe trên gateway của mạng minikube (192.168.49.1:9030) -> 127.0.0.1:19030 (tunnel ssh -> StarRocks
-# máy dev). Không dùng được sr-relay của compose (172.17.0.1): trong node minikube, 172.17.0.1 là docker0 của chính
-# node. Các dịch vụ ngoài là Service không selector trỏ tới IP: container compose tạo lại (IP đổi) thì chạy lại up.sh.
+# Pod tới các dịch vụ ngoài cluster qua relay poc-k8s-relay (socat, mạng host) nghe trên gateway của mạng minikube
+# (192.168.49.1): 8080 -> Keycloak, 9000 -> MinIO (IP container trong mạng compose), 9030 -> 127.0.0.1:19030 (tunnel ssh
+# -> StarRocks máy dev). Không nối container minikube vào mạng compose: CLI minikube (status/start/image load) lỗi khi
+# node có hai IP. Không dùng sr-relay của compose (172.17.0.1): trong node, 172.17.0.1 là docker0 của chính node.
+# Container compose tạo lại (IP đổi) thì chạy lại up.sh.
 set -eu
 cd "$(dirname "$0")/../.."
 PROJECT="${PROJECT:-$HOME/poc-api-builder}"
@@ -19,13 +20,11 @@ CLIENT_USER="${CLIENT_USER:-cuong.le}"
 
 envv() { grep -m1 -E "^$1=" "$PROJECT/.env" | cut -d= -f2- || true; }
 ip_of() { docker inspect -f "{{(index .NetworkSettings.Networks \"$NET\").IPAddress}}" "$1"; }
-connected() { docker inspect -f '{{json .NetworkSettings.Networks}}' minikube | grep -q "\"$NET\""; }
 
 if [ "${1:-}" = "down" ]; then
   kubectl delete namespace dapi --ignore-not-found
   kubectl -n ingress-nginx delete service ingress-pods --ignore-not-found
-  if connected; then docker network disconnect "$NET" minikube; fi
-  docker rm -f poc-sr-relay-k8s >/dev/null 2>&1 || true
+  docker rm -f poc-k8s-relay >/dev/null 2>&1 || true
   minikube stop
   exit 0
 fi
@@ -34,14 +33,15 @@ echo "== minikube"
 minikube status >/dev/null 2>&1 || minikube start
 minikube addons enable metrics-server >/dev/null
 minikube addons enable ingress >/dev/null
-connected || docker network connect "$NET" minikube
 kubectl -n ingress-nginx wait --for=condition=ready pod -l app.kubernetes.io/component=controller --timeout=300s
 MK_GW=$(docker network inspect minikube -f '{{(index .IPAM.Config 0).Gateway}}')
-if [ -z "$(docker ps -q -f name=^poc-sr-relay-k8s$)" ]; then
-  docker rm -f poc-sr-relay-k8s >/dev/null 2>&1 || true
-  docker run -d --name poc-sr-relay-k8s --restart unless-stopped --network host alpine/socat:1.8.0.3 \
-    "TCP-LISTEN:9030,bind=$MK_GW,fork,reuseaddr" "TCP:127.0.0.1:${SR_TUNNEL_PORT:-19030}" >/dev/null
-fi
+KC_IP=$(ip_of poc-keycloak); MINIO_IP=$(ip_of poc-dapi-minio)
+docker rm -f poc-k8s-relay >/dev/null 2>&1 || true
+docker run -d --name poc-k8s-relay --restart unless-stopped --network host --entrypoint sh alpine/socat:1.8.0.3 -c "
+  socat TCP-LISTEN:8080,bind=$MK_GW,fork,reuseaddr TCP:$KC_IP:8080 &
+  socat TCP-LISTEN:9000,bind=$MK_GW,fork,reuseaddr TCP:$MINIO_IP:9000 &
+  socat TCP-LISTEN:9030,bind=$MK_GW,fork,reuseaddr TCP:127.0.0.1:${SR_TUNNEL_PORT:-19030} &
+  wait" >/dev/null
 
 echo "== ảnh poc-data-api/dapi:k8s"
 docker build -q -t poc-data-api/dapi:k8s dapi/
@@ -74,8 +74,7 @@ endpoints: [{addresses: ["$3"]}]
 ---
 EOF
 }
-{ ext keycloak 8080 "$(ip_of poc-keycloak)"; ext minio 9000 "$(ip_of poc-dapi-minio)"
-  ext starrocks 9030 "$MK_GW"; } | kubectl apply -f -
+{ ext keycloak 8080 "$MK_GW"; ext minio 9000 "$MK_GW"; ext starrocks 9030 "$MK_GW"; } | kubectl apply -f -
 
 echo "== DAPI"
 existed=$($K get deployment dapi-api -o name 2>/dev/null || true)
