@@ -1,0 +1,249 @@
+# DAPI trên Kubernetes (thử trên minikube của VPS): chỉ phần không trạng thái chạy trong cluster.
+#
+#   client ──► ingress-nginx (chia từng request) ──► Service dapi-api ──► N pod dapi-api (HPA theo CPU, 2..4)
+#                                                                    └─► dapi-redis (chính sách, rate limit, hàng đợi export)
+#   dapi-export-worker: 2 pod cố định, mỗi pod EXPORT_WORKER_CONCURRENCY khe (tổng cả cụm = 2 × số khe)
+#
+# Keycloak, MinIO, StarRocks (qua sr-relay) vẫn chạy ngoài cluster: up.sh tạo Service không selector trỏ tới IP của
+# chúng. Portal không chạy ở đây (giữ 1 bản ở compose); bộ API là ConfigMap dapi-apis chép từ var/apis.
+# dapi-redis/redis ở đây là BẢN RIÊNG của cluster (không dùng chung dapi-redis của compose): up.sh chép chính sách
+# của một client sang để chạy tải, bộ đếm rate limit và hàng đợi export của compose không bị đụng.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: dapi
+---
+# ---------------------------------------------------------------- Redis của cluster
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: dapi-redis, namespace: dapi}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: dapi-redis}}
+  template:
+    metadata: {labels: {app: dapi-redis}}
+    spec:
+      containers:
+        - name: redis
+          image: redis:7.4-alpine
+          args: ["redis-server", "--maxmemory", "128mb", "--maxmemory-policy", "noeviction"]
+          ports: [{containerPort: 6379}]
+          resources: {requests: {cpu: 50m, memory: 64Mi}, limits: {memory: 192Mi}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: dapi-redis, namespace: dapi}
+spec:
+  selector: {app: dapi-redis}
+  ports: [{port: 6379}]
+---
+# Cache kết quả (LRU), như redis của compose
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: redis, namespace: dapi}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: redis}}
+  template:
+    metadata: {labels: {app: redis}}
+    spec:
+      containers:
+        - name: redis
+          image: redis:7.4-alpine
+          args: ["redis-server", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+          ports: [{containerPort: 6379}]
+          resources: {requests: {cpu: 50m, memory: 64Mi}, limits: {memory: 192Mi}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: redis, namespace: dapi}
+spec:
+  selector: {app: redis}
+  ports: [{port: 6379}]
+---
+# ---------------------------------------------------------------- Data API
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: dapi-api, namespace: dapi}
+spec:
+  # Không đặt replicas: HPA quyết định (đặt ở đây thì mỗi lần apply sẽ ghi đè số pod HPA đã chọn)
+  selector: {matchLabels: {app: dapi-api}}
+  strategy: {type: RollingUpdate, rollingUpdate: {maxUnavailable: 0, maxSurge: 1}}
+  template:
+    metadata: {labels: {app: dapi-api}}
+    spec:
+      terminationGracePeriodSeconds: 40     # request dài nhất ~ timeout_sec 30 s + biên
+      containers:
+        - name: dapi-api
+          image: poc-data-api/dapi:k8s
+          imagePullPolicy: Never              # ảnh nạp sẵn bằng minikube image load
+          # 1 process / pod: một process FastAPI dùng tối đa ~1 CPU (bench), CPU của pod = sức của pod -> HPA tính đúng
+          command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080", "--workers", "1"]
+          ports: [{containerPort: 8080, name: http}]
+          env:
+            - {name: STARROCKS_HOST, value: starrocks}
+            - {name: STARROCKS_PORT, value: "9030"}
+            - {name: STARROCKS_USER, value: dapi_runner}
+            - name: STARROCKS_PASSWORD
+              valueFrom: {secretKeyRef: {name: dapi-secrets, key: DAPI_RUNNER_PASSWORD}}
+            - {name: STARROCKS_IMPERSONATE, value: "true"}
+            # Kết nối tới StarRocks của cả cụm = số pod × (POOL_SIZE + USER_POOL_SIZE × số người gọi đang hoạt động):
+            # maxReplicas của HPA phải tính theo ngân sách kết nối của StarRocks, không theo CPU của node
+            - {name: STARROCKS_USER_POOL_SIZE, value: "4"}
+            - {name: STARROCKS_POOL_SIZE, value: "8"}
+            - {name: STARROCKS_POOL_IDLE_SEC, value: "600"}
+            - {name: STARROCKS_POOL_RECYCLE_SEC, value: "1800"}
+            - {name: STARROCKS_SSL_CA, value: /ca/ca.crt}
+            - {name: STARROCKS_PREPARED, value: "true"}
+            - {name: STARROCKS_TIMEOUT_MARGIN_SEC, value: "5"}
+            - {name: API_RELOAD_PROBE, value: "false"}
+            - {name: API_DIR, value: /app/apis}
+            - {name: API_RELOAD_INTERVAL_SEC, value: "2"}
+            - {name: REDIS_URL, value: "redis://redis:6379/0"}
+            - {name: CACHE_ENABLED, value: "true"}
+            - {name: AUTH_MODE, value: jwt}
+            - name: OIDC_ISSUER
+              valueFrom: {configMapKeyRef: {name: dapi-config, key: OIDC_ISSUER}}
+            - {name: OIDC_JWKS_URL, value: "http://keycloak:8080/realms/poc/protocol/openid-connect/certs"}
+            - {name: OIDC_AUDIENCE, value: dapi-api}
+            - {name: POLICY_REDIS_URL, value: "redis://dapi-redis:6379/0"}
+            # Chỉ tin X-Real-IP do pod ingress-nginx ghi. Tên này là Service headless (up.sh tạo) -> IP các pod
+            # ingress, guard phân giải lại mỗi 30 s. Không tin cả dải pod: pod nào cũng tự ghi được X-Real-IP.
+            - {name: TRUSTED_PROXY_HOSTS, value: ingress-pods.ingress-nginx.svc.cluster.local}
+            - name: DAPI_PUBLIC_API_URL
+              valueFrom: {configMapKeyRef: {name: dapi-config, key: DAPI_PUBLIC_API_URL}}
+            - {name: EXPORT_ENABLED, value: "true"}
+            - {name: EXPORT_S3_ENDPOINT, value: "http://minio:9000"}
+            - {name: EXPORT_S3_BUCKET, value: dapi-results}
+            - {name: EXPORT_S3_ACCESS_KEY, value: dapi-export}
+            - name: EXPORT_S3_SECRET_KEY
+              valueFrom: {secretKeyRef: {name: dapi-secrets, key: DAPI_S3_SECRET_KEY}}
+          # HPA tính % CPU theo requests: request nhỏ để thấy được scale với tải nhẹ trên minikube.
+          # Prod: requests = sức thật của pod (bench: 1 CPU / 1 GB, ngân sách JSON 130 MB)
+          resources:
+            requests: {cpu: 200m, memory: 256Mi}
+            limits: {cpu: "1", memory: 1Gi}
+          # Chỉ nhận request khi đã nạp xong bộ API (khởi động nạp YAML đồng bộ, YAML sai thì dừng hẳn)
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 5
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+            failureThreshold: 6
+          lifecycle:
+            # Đợi ingress gỡ pod khỏi danh sách trước khi dừng, request đang tới không bị cắt
+            preStop: {sleep: {seconds: 5}}
+          volumeMounts:
+            - {name: apis, mountPath: /app/apis, readOnly: true}
+            - {name: ca, mountPath: /ca, readOnly: true}
+      volumes:
+        # Mọi pod thấy cùng bộ API. ConfigMap cập nhật qua symlink (~1 phút), runtime đọc theo nội dung nên vẫn
+        # nạp lại đúng. Prod: runtime đọc YAML từ Postgres của portal, hoặc PVC ReadWriteMany.
+        - name: apis
+          configMap: {name: dapi-apis}
+        - name: ca
+          configMap: {name: dapi-ca}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: dapi-api, namespace: dapi}
+spec:
+  selector: {app: dapi-api}
+  ports: [{name: http, port: 8080, targetPort: http}]
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: {name: dapi-api, namespace: dapi}
+spec:
+  scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: dapi-api}
+  minReplicas: 2          # 1 pod chết hoặc đang cập nhật thì vẫn còn pod phục vụ
+  maxReplicas: 4          # trần theo StarRocks (xem STARROCKS_POOL_SIZE) và theo node minikube
+  metrics:
+    - type: Resource
+      resource: {name: cpu, target: {type: Utilization, averageUtilization: 60}}
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 0
+      policies: [{type: Pods, value: 2, periodSeconds: 15}]
+    scaleDown:
+      stabilizationWindowSeconds: 60      # PoC: 60 s cho dễ quan sát. Prod: để mặc định 300 s
+      policies: [{type: Pods, value: 1, periodSeconds: 30}]
+---
+# ingress-nginx chia theo từng request trên danh sách IP pod (không đi qua ClusterIP của Service, vốn chỉ chia theo
+# kết nối TCP: kết nối keepalive cũ cứ dính vào pod cũ, pod mới scale lên không nhận được tải)
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: dapi-api
+  namespace: dapi
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "65"
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"      # tải file export stream thẳng, không đệm ở ingress
+spec:
+  ingressClassName: nginx
+  rules:
+    - http:
+        paths:
+          - {path: /, pathType: Prefix, backend: {service: {name: dapi-api, port: {name: http}}}}
+---
+# Tên DNS trả về IP các pod ingress-nginx đang sẵn sàng (headless): guard chỉ tin X-Real-IP từ các IP này
+apiVersion: v1
+kind: Service
+metadata: {name: ingress-pods, namespace: ingress-nginx}
+spec:
+  clusterIP: None
+  selector: {app.kubernetes.io/name: ingress-nginx, app.kubernetes.io/component: controller}
+  ports: [{port: 80}]
+---
+# ---------------------------------------------------------------- Worker export
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: dapi-export-worker, namespace: dapi}
+spec:
+  # Cố định, không autoscale: worker chỉ chờ StarRocks, thêm pod không làm StarRocks nhanh hơn.
+  # Tổng job chạy cùng lúc của cả cụm = replicas × EXPORT_WORKER_CONCURRENCY (bench E6: 4-8 với StarRocks 1 node)
+  replicas: 2
+  selector: {matchLabels: {app: dapi-export-worker}}
+  template:
+    metadata: {labels: {app: dapi-export-worker}}
+    spec:
+      # SIGTERM: worker thôi lấy job mới, chờ job đang chạy xong tối đa EXPORT_DRAIN_SEC rồi mới thoát.
+      # Grace period phải lớn hơn, không thì k8s SIGKILL giữa chừng.
+      terminationGracePeriodSeconds: 330
+      containers:
+        - name: worker
+          image: poc-data-api/dapi:k8s
+          imagePullPolicy: Never
+          command: ["python", "-m", "app.export_worker"]
+          env:
+            - {name: STARROCKS_HOST, value: starrocks}
+            - {name: STARROCKS_PORT, value: "9030"}
+            - {name: STARROCKS_SSL_CA, value: /ca/ca.crt}
+            - {name: STARROCKS_USER, value: dapi_runner}
+            - name: STARROCKS_PASSWORD
+              valueFrom: {secretKeyRef: {name: dapi-secrets, key: DAPI_RUNNER_PASSWORD}}
+            - {name: STARROCKS_IMPERSONATE, value: "true"}
+            - name: DAPI_EXPORTER_PASSWORD
+              valueFrom: {secretKeyRef: {name: dapi-secrets, key: DAPI_EXPORTER_PASSWORD}}
+            - {name: POLICY_REDIS_URL, value: "redis://dapi-redis:6379/0"}
+            - {name: EXPORT_ENABLED, value: "true"}
+            - {name: EXPORT_WORKER_CONCURRENCY, value: "2"}
+            - {name: EXPORT_DRAIN_SEC, value: "300"}
+            - {name: EXPORT_S3_ENDPOINT, value: "http://minio:9000"}
+            - name: EXPORT_S3_ENDPOINT_FOR_STARROCKS
+              valueFrom: {configMapKeyRef: {name: dapi-config, key: EXPORT_S3_ENDPOINT_FOR_STARROCKS}}
+            - {name: EXPORT_S3_BUCKET, value: dapi-results}
+            - {name: EXPORT_S3_ACCESS_KEY, value: dapi-export}
+            - name: EXPORT_S3_SECRET_KEY
+              valueFrom: {secretKeyRef: {name: dapi-secrets, key: DAPI_S3_SECRET_KEY}}
+            - {name: LOG_LEVEL, value: INFO}
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 512Mi}
+          volumeMounts:
+            - {name: ca, mountPath: /ca, readOnly: true}
+      volumes:
+        - name: ca
+          configMap: {name: dapi-ca}

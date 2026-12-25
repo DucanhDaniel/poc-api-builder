@@ -44,6 +44,7 @@ HEARTBEAT_SEC = 10
 STALE_SEC = int(os.getenv("EXPORT_STALE_SEC", "60"))
 SWEEP_SEC = int(os.getenv("EXPORT_SWEEP_SEC", "600"))
 TMP_MAX_AGE_SEC = int(os.getenv("EXPORT_TMP_MAX_AGE_SEC", "3600"))
+DRAIN_SEC = int(os.getenv("EXPORT_DRAIN_SEC", "300"))   # SIGTERM: chờ job đang chạy xong tối đa chừng này giây
 WORKER = f"{socket.gethostname()}:{os.getpid()}"
 CANCEL_POLL_SEC = 1.0
 # Job đang chạy trong worker này: id -> {user, kind ("runner" | "exporter"), cid (connection id đang chạy câu),
@@ -309,10 +310,11 @@ def _epoch(iso: str) -> float:
     return dt.datetime.fromisoformat(iso).timestamp()
 
 
-async def slot(n: int) -> None:
-    """Khe chạy job: lấy job theo chia lượt; không có thì chờ token đánh thức (job mới) tối đa 2 giây rồi hỏi lại."""
+async def slot(n: int, stop: asyncio.Event) -> None:
+    """Khe chạy job: lấy job theo chia lượt; không có thì chờ token đánh thức (job mới) tối đa 2 giây rồi hỏi lại.
+    Có lệnh dừng (SIGTERM) thì thôi lấy job mới; job đang chạy vẫn chạy tới xong."""
     r = xp.redis()
-    while True:
+    while not stop.is_set():
         try:
             job_id = await xp.next_job()
             if job_id is None:
@@ -382,15 +384,27 @@ async def main() -> None:
             loop.add_signal_handler(sig, stop.set)
         except NotImplementedError:   # Windows
             pass
-    tasks = [asyncio.create_task(slot(i)) for i in range(CONCURRENCY)]
-    tasks += [asyncio.create_task(recover_forever()), asyncio.create_task(sweep_forever()),
-              asyncio.create_task(cancel_watch_forever())]
+    slots = [asyncio.create_task(slot(i, stop)) for i in range(CONCURRENCY)]
+    # Vòng theo dõi hủy + nhịp sống của từng job vẫn chạy trong lúc chờ job dở chạy xong
+    tasks = [asyncio.create_task(recover_forever()), asyncio.create_task(sweep_forever()),
+             asyncio.create_task(cancel_watch_forever())]
     log.info("Worker %s: %d slot, StarRocks %s:%s, chạy SQL bằng %s%s, ghi file bằng %s, S3 %s (StarRocks ghi qua %s)",
              WORKER, CONCURRENCY, core.STARROCKS["host"], core.STARROCKS["port"], core.STARROCKS["user"],
              " + EXECUTE AS người gọi" if core.IMPERSONATE else "", EXPORTER_LOGIN["user"], xp.S3_ENDPOINT,
              xp.S3_ENDPOINT_FOR_STARROCKS)
     await stop.wait()
-    for t in tasks:
+    # Tắt êm (k8s scale xuống, cập nhật bản mới): không lấy job mới, chờ job đang chạy xong tối đa DRAIN_SEC.
+    # terminationGracePeriodSeconds của pod phải lớn hơn DRAIN_SEC. Quá hạn mà job chưa xong thì bỏ: job đó
+    # thành FAILED WORKER_LOST sau STALE_SEC (recover_forever của worker khác), bảng tạm được dọn sau.
+    busy = [j for j in RUNNING]
+    log.info("Worker %s nhận lệnh dừng: thôi lấy job mới, chờ %d job đang chạy (tối đa %d s)%s", WORKER, len(busy),
+             DRAIN_SEC, f": {', '.join(busy)}" if busy else "")
+    _, pending = await asyncio.wait(slots, timeout=DRAIN_SEC)
+    if pending:
+        log.warning("Worker %s: hết %d s chờ, bỏ %d job: %s", WORKER, DRAIN_SEC, len(RUNNING), ", ".join(RUNNING))
+    else:
+        log.info("Worker %s: không còn job đang chạy, dừng", WORKER)
+    for t in [*pending, *tasks]:
         t.cancel()
 
 
