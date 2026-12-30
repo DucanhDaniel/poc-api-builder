@@ -1,4 +1,4 @@
-"""Quyền đọc dữ liệu của API: chạy bằng danh tính ai, đọc được gì, ai chịu trách nhiệm.
+"""Quyền đọc dữ liệu của API: chạy bằng danh tính ai, đọc được gì.
 
   Lúc soạn/đăng  SQL chạy bằng DANH TÍNH NGƯỜI DÙNG: token Keycloak (portal giữ trong phiên, hoặc SSA chuyển sang
                  qua header Authorization) đăng nhập StarRocks như user JWT cùng tên. StarRocks tự cưỡng chế quyền
@@ -8,17 +8,15 @@
                  SELECT trên các bảng/view trong SQL của API được duyệt (hợp mọi API đã cấp), và cho dapi_runner
                  IMPERSONATE người đó. Bảng của một API chốt lúc đăng, sau khi người đăng chạy thử thành công bằng
                  quyền của mình.
-  Định kỳ        Nhóm sở hữu (nhóm LDAP) còn đọc được các bảng đó không: chạy thử LIMIT 0 bằng danh tính chỉ mang
-                 quyền của nhóm. Mất quyền thì cảnh báo, yêu cầu chuyển chủ sở hữu; KHÔNG tự cắt API.
+  Định kỳ        Chạy thử SQL của từng API bằng danh tính những người đã được duyệt (apis.health_check).
 
 Hai cách cưỡng chế (settings.ACCESS_BACKEND):
-  native  GRANT/REVOKE của StarRocks. Nhóm = role grp_<nhóm>; dò quyền nhóm: dapi_probe SET ROLE grp_<nhóm>.
+  native  GRANT/REVOKE của StarRocks.
   ranger  FE chạy access_control=ranger, mọi quyền là policy Ranger (dịch vụ "starrocks"). User LDAP đăng nhập qua
           security integration dapi_jwt, nhóm lấy từ LDAP (group provider). Quyền DAPI cấp là policy
           "dapi: <catalog>.<db>.<đối tượng>" ghi qua REST: MỘT policy cho mỗi đối tượng, mỗi người dùng một item,
           mức ưu tiên Override (Ranger không cho hai policy cùng resource cùng mức; policy nền của người quản trị dữ
           liệu ở mức Normal); và policy "dapi: impersonate" (resource user = những người đã được cấp, item dapi_runner).
-          Dò quyền nhóm: user dapi_probe_<nhóm>, thuộc đúng nhóm đó (group provider file của FE).
 EXECUTE AS chỉ nhận user đã có trong StarRocks (user ảo của security integration không được). Môi trường thật mỗi
 người đã có tài khoản StarRocks riêng (OIDC với FreeIPA) do nền tảng tạo; PoC: deploy/starrocks/init/05-dapi-identity.sql.
 DAPI KHÔNG tạo user: chưa có tài khoản thì không duyệt được (409 NO_DB_ACCOUNT).
@@ -44,7 +42,6 @@ log = logging.getLogger("dapi.access")
 # client kiểm chứng chỉ bằng CA của PoC (STARROCKS_SSL_CA).
 _SR = dict(host=core.STARROCKS["host"], port=core.STARROCKS["port"], connection_timeout=5, autocommit=True,
            **core.STARROCKS_TLS)
-_GROUP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
 
 
 class IdentityError(Exception):
@@ -85,49 +82,16 @@ def user_runner(username: str, token: str) -> core.DirectStarRocks:
     return core.DirectStarRocks(connect, label=username)
 
 
-def _service(user: str, password: str, role: Optional[str] = None) -> core.DirectStarRocks:
+def _service(user: str, password: str) -> core.DirectStarRocks:
     return core.DirectStarRocks(lambda: mysql.connector.connect(user=user, password=password, use_pure=True, **_SR),
-                                role=role, label=user)
+                                label=user)
 
 
-# --------------------------------------------------------------------------- nhóm sở hữu
-
-
-def group_role(group: str) -> str:
-    return S.GROUP_ROLE_PREFIX + group.replace("-", "_").replace(".", "_").lower()
-
-
-def valid_group(group: str) -> bool:
-    return bool(_GROUP_RE.match(group or ""))
+# --------------------------------------------------------------------------- cách cưỡng chế
 
 
 def ranger_mode() -> bool:
     return S.ACCESS_BACKEND == "ranger"
-
-
-def probe_user(group: str) -> str:
-    """Ranger: user dò quyền của nhóm (data-engineers -> dapi_probe_data_engineers), khớp deploy/starrocks/tls-start.sh."""
-    return S.PROBE_USER_PREFIX + group.replace("-", "_").replace(".", "_").lower()
-
-
-def group_runner(group: str) -> core.DirectStarRocks:
-    """Danh tính chỉ mang quyền của nhóm `group`."""
-    if ranger_mode():
-        return _service(probe_user(group), S.PROBE_PASSWORD)
-    return _service(S.PROBE_USER, S.PROBE_PASSWORD, role=group_role(group))
-
-
-def probe_as_group(spec: dict, group: str) -> Optional[str]:
-    """Nhóm `group` còn chạy được SQL của API không (LIMIT 0). None = được; chuỗi = lý do."""
-    if not valid_group(group):
-        return f"Invalid group name: {group!r}"
-    try:
-        core.probe_sql(core.build_api(core.ApiSpec.model_validate(spec)), group_runner(group))
-        return None
-    except core.ApiDefinitionError as e:  # không đủ quyền, nhóm chưa có danh tính dò quyền, SQL lỗi
-        return str(e)
-    except core.ApiError as e:            # không đăng nhập được bằng user dò quyền của nhóm
-        return f"{e.body.code}: {e.body.message}"
 
 
 _VIEW_CHECK: Optional[bool] = None
@@ -412,7 +376,7 @@ def _policy_body(obj: str, kind: str, users: list[str], via: dict[tuple[str, str
         labels.update(f"dapi-api:{x}" for x in a)
     return {
         "service": R.SERVICE, "name": policy_name(obj), "policyPriority": 1, "isEnabled": True, "isAuditEnabled": True,
-        "description": (f"Data API Platform: users approved to call APIs that read {obj}. " + "; ".join(parts) +
+        "description": (f"Data API: users approved to call APIs that read {obj}. " + "; ".join(parts) +
                         ". Managed by DAPI from approved access requests in SSA. Do not edit manually.")[:1000],
         "policyLabels": sorted(labels),
         "resources": resources,
@@ -437,7 +401,7 @@ async def _ranger_sync_impersonate(username: str, keep: bool) -> None:
                 return
             await R.ensure_user(c, S.RUNNER_USER, "DAPI Data API runner: EXECUTE AS approved API callers")
             body = {"service": R.SERVICE, "name": IMPERSONATE_POLICY, "isEnabled": True, "isAuditEnabled": True,
-                    "description": "Data API Platform: the Data API account runs each API call as the calling user "
+                    "description": "Data API: the DAPI service account runs each API call as the calling user "
                                    "(EXECUTE AS). Users are added when an access request is approved in SSA. "
                                    "Managed by DAPI. Do not edit manually.",
                     "policyLabels": [R.LABEL], "resources": {"user": {"values": sorted(users)}},

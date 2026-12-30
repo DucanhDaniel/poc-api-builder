@@ -27,11 +27,11 @@ fi
 printf '%s\n' "$security_sql" | $MYSQL
 
 if [ -n "${DAPI_RUNNER_PASSWORD:-}" ]; then
-  echo "[init] Data API Platform: role theo nhóm, user JWT, user dịch vụ dapi_runner/dapi_grantor/dapi_probe"
+  echo "[init] Data API: role theo nhóm, user JWT, user dịch vụ dapi_runner/dapi_grantor"
   jwt_props=$(printf '{"jwks_url": "%s", "principal_field": "preferred_username", "required_issuer": "%s", "required_audience": "%s"}' \
     "$JWT_JWKS_URL" "$JWT_ISSUER" "${JWT_AUDIENCE:-starrocks}")
   sed -e "s|__JWT_PROPS__|${jwt_props}|g" -e "s/__DAPI_RUNNER_PASSWORD__/${DAPI_RUNNER_PASSWORD}/g" \
-      -e "s/__DAPI_GRANTOR_PASSWORD__/${DAPI_GRANTOR_PASSWORD}/g" -e "s/__DAPI_PROBE_PASSWORD__/${DAPI_PROBE_PASSWORD}/g" \
+      -e "s/__DAPI_GRANTOR_PASSWORD__/${DAPI_GRANTOR_PASSWORD}/g" \
       /init/05-dapi-identity.sql | $MYSQL
   if ! $MYSQL -N -s -e "SHOW RESOURCE GROUPS ALL" | grep -q "^rg_dapi_api"; then
     # Cùng mức với rg_data_api của api_reader: API chạy bằng dapi_runner không chiếm hết cụm
@@ -60,7 +60,7 @@ fi
 if [ "${STARROCKS_ACCESS_CONTROL:-native}" = "ranger" ] && [ -n "${DAPI_RUNNER_PASSWORD:-}" ]; then
   # FE chạy access_control=ranger (deploy/starrocks/tls-start.sh): GRANT native ở trên vẫn nằm trong metadata nhưng không còn
   # tác dụng; quyền là policy của dịch vụ Ranger "starrocks" (ranger-init tạo policy nền, DAPI tạo policy hệ thống).
-  echo "[init] Ranger: group provider LDAP + file, security integration dapi_jwt, user dò quyền dapi_probe_<nhóm>"
+  echo "[init] Ranger: group provider LDAP, security integration dapi_jwt"
   gps=$($MYSQL -N -s -e "SHOW GROUP PROVIDERS" | cut -f1)
   if ! printf '%s\n' "$gps" | grep -qx dapi_ldap; then
     $MYSQL -e "CREATE GROUP PROVIDER dapi_ldap PROPERTIES (\"type\"=\"ldap\", \"ldap_conn_url\"=\"${SR_LDAP_URL}\",
@@ -69,9 +69,6 @@ if [ "${STARROCKS_ACCESS_CONTROL:-native}" = "ranger" ] && [ -n "${DAPI_RUNNER_P
       \"ldap_group_identifier_attr\"=\"cn\", \"ldap_group_member_attr\"=\"member\", \"ldap_user_search_attr\"=\"uid=([^,]+)\",
       \"ldap_cache_refresh_interval\"=\"60\")"
   fi
-  # Thành viên đọc từ fe/conf/dapi_service_groups.txt (tls-start.sh ghi): mỗi user dò quyền thuộc đúng một nhóm
-  printf '%s\n' "$gps" | grep -qx dapi_service_groups || \
-    $MYSQL -e "CREATE GROUP PROVIDER dapi_service_groups PROPERTIES (\"type\"=\"file\", \"group_file_url\"=\"dapi_service_groups.txt\")"
   # User LDAP đăng nhập bằng token Keycloak mà không cần tạo user trước; nhóm lấy từ LDAP lúc đăng nhập
   si_props="\"jwks_url\"=\"${JWT_JWKS_URL}\", \"principal_field\"=\"preferred_username\", \"required_issuer\"=\"${JWT_ISSUER}\",
     \"required_audience\"=\"${JWT_AUDIENCE:-starrocks}\", \"group_provider\"=\"dapi_ldap\""
@@ -81,10 +78,6 @@ if [ "${STARROCKS_ACCESS_CONTROL:-native}" = "ranger" ] && [ -n "${DAPI_RUNNER_P
     $MYSQL -e "CREATE SECURITY INTEGRATION dapi_jwt PROPERTIES (\"type\"=\"authentication_jwt\", ${si_props},
       \"comment\"=\"User LDAP dang nhap bang token Keycloak (realm poc)\")"
   fi
-  for g in ${DAPI_PROBE_GROUPS:-admins data-engineers api-consumers}; do
-    u="dapi_probe_$(printf '%s' "$g" | tr '.-' '__')"
-    $MYSQL -e "CREATE USER IF NOT EXISTS '$u'@'%' IDENTIFIED BY '${DAPI_PROBE_PASSWORD}'; ALTER USER '$u'@'%' IDENTIFIED BY '${DAPI_PROBE_PASSWORD}'"
-  done
   # User JWT native của 05 (an.nguyen...) giữ lại: giả lập môi trường thật, nơi mỗi người có sẵn tài khoản StarRocks
   # riêng (OIDC với FreeIPA). FE xét native trước integration; user native cũng xác thực bằng token Keycloak, nhóm vẫn
   # lấy từ group provider. Data API EXECUTE AS các user này (DAPI không tạo user): không được xóa ở đây.

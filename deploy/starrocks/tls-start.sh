@@ -40,8 +40,8 @@ fi
 # ---------------------------------------------------------------- phân quyền: native (mặc định) hoặc Apache Ranger
 # STARROCKS_ACCESS_CONTROL=ranger: FE tải policy của dịch vụ Ranger "starrocks" (RANGER_URL), mọi kiểm quyền trên
 # StarRocks (kể cả catalog Iceberg) đi qua Ranger; GRANT native vẫn nằm trong metadata nhưng không còn tác dụng.
-# Nhóm của user lấy từ LDAP (group provider dapi_ldap, tạo ở starrocks-init) + file dapi_service_groups.txt (user dò
-# quyền theo nhóm của DAPI). User LDAP đăng nhập bằng token Keycloak qua security integration dapi_jwt.
+# Nhóm của user lấy từ LDAP (group provider dapi_ldap, tạo ở starrocks-init). User LDAP đăng nhập
+# bằng token Keycloak qua security integration dapi_jwt.
 # Đổi chế độ phải khởi động lại FE (tài liệu StarRocks yêu cầu).
 CONF_DIR=/data/deploy/starrocks/fe/conf
 sed -i '/^# >>> ranger-start/,/^# <<< ranger-start/d' "$FE_CONF"
@@ -62,15 +62,10 @@ if [ "${STARROCKS_ACCESS_CONTROL:-native}" = "ranger" ]; then
   <property><name>ranger.plugin.starrocks.policy.rest.client.read.timeoutMs</name><value>30000</value></property>
 </configuration>
 EOF
-  # Nhóm của user dò quyền: dapi_probe_<nhóm> thuộc đúng một nhóm (production: tài khoản dịch vụ trong LDAP)
-  : > "$CONF_DIR/dapi_service_groups.txt"
-  for g in ${DAPI_PROBE_GROUPS:-admins data-engineers api-consumers}; do
-    printf '%s:dapi_probe_%s\n' "$g" "$(printf '%s' "$g" | tr '.-' '__')" >> "$CONF_DIR/dapi_service_groups.txt"
-  done
   cat >> "$FE_CONF" <<EOF
 # >>> ranger-start (deploy/starrocks/tls-start.sh)
 access_control = ranger
-group_provider = dapi_ldap,dapi_service_groups
+group_provider = dapi_ldap
 authentication_chain = native,dapi_jwt
 # <<< ranger-start
 EOF

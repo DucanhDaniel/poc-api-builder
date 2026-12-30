@@ -23,7 +23,7 @@ from .auth import User, require
 
 log = logging.getLogger("dapi.exports")
 router = APIRouter(prefix="/portal/api", tags=["exports"])
-_CONTROL = ("limit", "cursor", "disposition", "format", "wait_timeout")
+_CONTROL = ("disposition", "format", "wait_timeout")
 
 
 def _http(e: xp.ExportError) -> HTTPException:
@@ -84,6 +84,8 @@ async def create_export(body: ExportIn, request: Request, user: User = Depends(r
     if not row:
         raise HTTPException(404, f"{body.api} is not published")
     api = core.build_api(core.ApiSpec.model_validate(row["spec"]))
+    if api.spec.delivery_mode == "sync":
+        raise HTTPException(400, f"{body.api} does not offer file export. Call the API to get its rows")
     params = {k: v for k, v in body.params.items() if k not in _CONTROL and v not in ("", None)}
     try:
         values = api.query_model.model_validate(params).model_dump()

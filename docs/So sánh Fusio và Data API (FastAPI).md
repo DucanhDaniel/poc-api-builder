@@ -1,4 +1,4 @@
-# So sánh Fusio và Data API Platform (FastAPI)
+# So sánh Fusio và Data API (FastAPI)
 
 *Bài toán: mở dữ liệu Lakehouse (StarRocks + Iceberg) thành API cho các hệ thống nội bộ khác. Người dùng của data platform tạo API từ SQL, quản trị cấp quyền cho từng hệ thống.*
 *Cả hai đã dựng và chạy trên cùng stack PoC (OpenLDAP + Keycloak, proxy HTTPS netserve, CA nội bộ). Số liệu đo ngày 07–08/12/2026, trừ khi ghi khác.*
@@ -11,7 +11,7 @@
 
 - **Fusio** có sẵn phần lõi của API management qua API: app key/secret, token, scope theo API, khóa app/thu hồi quyền có hiệu lực ngay, log và thống kê. Điểm yếu nằm ở **cơ chế hạn mức**: đếm từ bảng log, không nguyên tử, `Retry-After` cố định 15 phút, không giới hạn số request đồng thời. Thêm vào đó: token sống 2 ngày, log ghi nguyên token. Với IP riêng cho mỗi hệ thống, chuyện "bị chặn IP vạ lây sang hệ thống khác" không còn đáng kể.
 - **Đo tải Fusio (08/12, mục 9):** hạn mức vượt khi gọi dồn (12/10 qua netserve, tới 37/10 khi gọi thẳng, 50/10 khi câu đếm chậm). Chi phí đếm tăng theo log: cửa sổ giờ với ~39k dòng làm thông lượng giảm 57%. Cửa sổ ngày với 1M dòng còn **1,7 req/s**, vì MySQL chọn sai index và quét cả bảng log. Muốn dùng Fusio thì phải **bỏ hẳn rate của Fusio**, kể cả rate mặc định.
-- **Data API Platform** (FastAPI tự viết) làm chặt phần hạn mức (đo đúng 5/5 burst, 2/2 đồng thời), token 5 phút, đăng API có kiểm và chạy thử trước, API lưu trong Git. Đổi lại là **khoảng 4.800 dòng code tự bảo trì**.
+- **Data API** (FastAPI tự viết) làm chặt phần hạn mức (đo đúng 5/5 burst, 2/2 đồng thời), token 5 phút, đăng API có kiểm và chạy thử trước, API lưu trong Git. Đổi lại là **khoảng 4.800 dòng code tự bảo trì**.
 - **Trong cả hai phương án, data platform vẫn phải tự làm phần lớn:** giao diện, soạn SQL, suy schema, chạy thử, quy trình đăng, quản lý hệ thống. Fusio chỉ thay được khoảng **1.100 dòng** (token, credential, hạn mức, usage), đổi lại phải vận hành thêm Fusio (PHP + MySQL) và viết code đồng bộ giữa hai database. Chi tiết ở mục 8.
 
 ---
@@ -52,7 +52,7 @@
 | Image chạy Apache prefork + mod_php | Mỗi request chiếm một tiến trình PHP. Tối đa 150 tiến trình, có keep-alive. **Đo 08/12:** 200 kết nối keep-alive ở 50 req/s thì p99 = 29 giây (kết nối xếp hàng tới hết bài đo). Với 100 kết nối thì p99 = 41 ms. | Trung bình. Đặt sau nginx (netserve đã làm) hoặc chuyển sang php-fpm, chỉnh số tiến trình theo RAM. |
 | Xóa app không gỡ scope | Xóa app (xóa mềm) xong, xóa scope vẫn bị 409 "Scope is assigned to an app". | Thấp, nhưng lớp đồng bộ của data platform phải gỡ scope khỏi app trước khi xóa. |
 
-## 3. Data API Platform (FastAPI) làm tốt
+## 3. Data API (FastAPI) làm tốt
 
 Đo trên `https://netserve:9443`, hệ thống thử `bao-cao-y` gọi từ mạng `partner-net`.
 
@@ -71,7 +71,7 @@
 | Tối ưu cho StarRocks | Prepared statement, chặn khoảng ngày và `limit`, keyset, time travel Iceberg, CSV, cache Redis dùng chung, timeout khớp `query_timeout`. |
 | Nhẹ, nhanh | Lớp bảo vệ thêm **~1,8 ms** p50. Container ~180 MB RAM dưới tải (đo 04/12). |
 
-## 4. Data API Platform (FastAPI) chưa tốt
+## 4. Data API (FastAPI) chưa tốt
 
 | Vấn đề | Mức độ / cách xử lý |
 | --- | --- |

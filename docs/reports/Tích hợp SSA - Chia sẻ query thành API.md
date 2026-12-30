@@ -1,6 +1,8 @@
 # Tích hợp SSA: chia sẻ query thành API
 
-Tài liệu cho nhóm SSA (sqllab-be, frontend) và nhóm Data API Platform (DAPI). Nội dung: thêm mục **"Chia sẻ dạng API"** vào menu ⋮ của SQL Editor, để người dùng biến một query đã lưu thành API cho hệ thống khác gọi.
+> **Đã lỗi thời, không gửi cho nhóm SSA.** Tài liệu này viết ngày 14/12/2026 và chỉ giữ để tra lại. Nhiều phần đã bỏ hoặc đổi, ví dụ nhóm sở hữu API, `/me/groups` và khái niệm hệ thống gọi. Bản đang dùng: [docs/ban-giao-ssa](<../ban-giao-ssa/1. Tổng quan luồng.md>).
+
+Tài liệu cho nhóm SSA (sqllab-be, frontend) và nhóm Data API (DAPI). Nội dung: thêm mục **"Chia sẻ dạng API"** vào menu ⋮ của SQL Editor, để người dùng biến một query đã lưu thành API cho hệ thống khác gọi.
 
 Đã chạy thử toàn bộ luồng trên PoC (14/12/2026), xem mục 7; chạy lại với quyền là policy Ranger, xem mục 8.4.
 
@@ -177,16 +179,16 @@ Sau bước này gọi lại `/analyze` với `{"sql": <sql mới>, "param_types
 ### 4.5 `POST /preview`: chạy thử như Data API sẽ chạy
 
 ```json
-{"spec": {<spec ở 4.6>}, "params": {"from_date": "2026-07-23", "to_date": "2026-08-23", "limit": 1000}}
+{"spec": {<spec ở 4.6>}, "params": {"from_date": "2026-07-23", "to_date": "2026-08-23"}}
 ```
 
-Phản hồi có `status`, `body` và `ms`. `body` giống hệt phản hồi API thật: `{"items": [...], "has_more": false}`. Lỗi thì `body.error` có `code`, `message`, `cause`.
+Phản hồi có `status`, `body`, `ms` và `more`. `body` giống phản hồi API thật, `{"items": [...]}`, nhưng chỉ lấy 200 dòng đầu; còn nữa thì `more` là `true`. Lỗi thì `body.error` có `code`, `message`, `cause`.
 
 ### 4.6 `PUT /apis/{name}/draft` rồi `POST /apis/{name}/publish`
 
 ```json
 {"spec": {"name": "check_gpon", "path": "/v1/ssa/check-gpon", "group": "ssa", "owner": "data-engineers",
-          "summary": "check gpon", "tags": [], "cache_ttl_sec": 300, "default_limit": 1000, "max_limit": 5000,
+          "summary": "check gpon", "tags": [], "cache_ttl_sec": 300,
           "params": {...từ /parameterize}, "date_range": ["from_date", "to_date"], "max_date_range_days": 62,
           "response": {"part_date": "int", "province": "str", "total_call": "int", "call_drop": "int"},
           "sql": "<sql đã tham số hóa>"},
@@ -328,7 +330,7 @@ Ví dụ (lấy từ PoC):
 {
   "name": "dap: iceberg_catalog.telecom.cdr_daily",
   "policyPriority": 1,
-  "description": "Data API Platform: hệ thống gọi API được đọc iceberg_catalog.telecom.cdr_daily. ssa-demo-x (Hệ thống X (demo)) qua API check_gpon; ssa-demo-y (He thong Y (demo)) qua API check_gpon. Do DAPI quản lý (...), không sửa tay.",
+  "description": "Data API: hệ thống gọi API được đọc iceberg_catalog.telecom.cdr_daily. ssa-demo-x (Hệ thống X (demo)) qua API check_gpon; ssa-demo-y (He thong Y (demo)) qua API check_gpon. Do DAPI quản lý (...), không sửa tay.",
   "policyLabels": ["dap-api:check_gpon", "dap-managed", "dap-system:ssa-demo-x", "dap-system:ssa-demo-y"],
   "resources": {"catalog": {"values": ["iceberg_catalog"]}, "database": {"values": ["telecom"]},
                 "table": {"values": ["cdr_daily"]}, "column": {"values": ["*"]}},

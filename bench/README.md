@@ -11,7 +11,7 @@ pod. Kết quả và kết luận: [RESULTS.md](RESULTS.md).
 | Giới hạn như một pod | `BENCH_MEM` (mặc định `1g`, không swap), `BENCH_CPUS` (mặc định `1`), `BENCH_WORKERS` (mặc định `1`) |
 | StarRocks | Container `poc-starrocks` local (3.5.15), cùng mạng Docker với runtime: không đi qua tunnel VPS |
 | Dữ liệu | `bench.narrow`: 2 triệu dòng × 5 cột. `bench.wide`: 500k dòng × 50 cột (10 int, 10 double, 5 date, 5 datetime, 15 chuỗi 8–20 ký tự, 4 chuỗi 128 ký tự). Bảng nội bộ để thời gian StarRocks nhỏ, tách được chi phí phía FastAPI |
-| API | `bench/apis/`: `/v1/bench/narrow`, `/v1/bench/wide`, keyset theo `id`, `max_limit` rất cao (chỉ để đo) |
+| API | `bench/apis/`: `/v1/bench/narrow`, `/v1/bench/wide`, chọn dòng bằng `after` + `limit` (khoảng `id`), số dòng rất cao (chỉ để đo) |
 | Đo đạc | `Server-Timing` của runtime: `db` (cả chặng StarRocks), `exec` (tới khi có kết quả), `fetch` (kéo + giải mã dòng), `ser` (kiểm kiểu + dựng JSON). `BENCH_METRICS=true` thêm `X-Bench-Rss-Kb` / `X-Bench-Maxrss-Kb` (RSS hiện tại / đỉnh của process). Script đọc thêm `memory.peak` của cgroup |
 
 Chuỗi trong dữ liệu là md5 (ngẫu nhiên) nên nén gzip kém hơn dữ liệu thật: tỷ lệ gzip ở E1 là cận dưới.

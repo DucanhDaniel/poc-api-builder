@@ -1,4 +1,4 @@
--- View trong default_catalog đọc từ Iceberg catalog. Ban đầu làm cho DAB; nay catalog của Data API Platform
+-- View trong default_catalog đọc từ Iceberg catalog. Ban đầu làm cho DAB; nay catalog của Data API
 -- (DAPI_CATALOG_SCHEMAS) và DAB (profile dab) dùng.
 CREATE DATABASE IF NOT EXISTS default_catalog.api_views;
 

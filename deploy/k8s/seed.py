@@ -1,7 +1,7 @@
 """Tạo Secret và chép chính sách client cho DAPI trên minikube. Chạy trên VPS (python3 của máy, chỉ thư viện chuẩn),
 do up.sh gọi. Không in mật khẩu/secret: giá trị đi thẳng vào `kubectl apply -f -` / `redis-cli -x` qua stdin.
 
-  python3 seed.py secrets <project_dir>          Secret dapi-secrets: mật khẩu dapi_runner, dapi_exporter, khóa S3
+  python3 seed.py secrets <project_dir>          Secret dapi-secrets: mật khẩu dapi_runner, dapi_exporter, dapi_jobs, khóa S3
   python3 seed.py client <project_dir> <user>    Secret dapi-loadtest (client của <user>, lấy như nút Reveal trên SSA)
                                                  + chép chính sách client từ dapi-redis của compose sang dapi-redis
                                                  của cluster, bỏ giới hạn rpm và cho phép dải IP pod (để chạy tải)
@@ -52,7 +52,7 @@ def post(url: str, body: dict, token: str = "", form: bool = False) -> dict:
 def secrets(project: str) -> None:
     env = read_env(project)
     secret("dapi-secrets", {k: env[k] for k in ("DAPI_RUNNER_PASSWORD", "DAPI_EXPORTER_PASSWORD",
-                                                "DAPI_S3_SECRET_KEY")})
+                                                "DAPI_S3_SECRET_KEY", "DAPI_JOBS_DB_PASSWORD")})
 
 
 def client(project: str, user: str) -> None:

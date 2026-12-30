@@ -1,4 +1,4 @@
--- Data API Platform: danh tính người viết + role riêng cho từng API (cần StarRocks >= 3.5: xác thực JWT).
+-- Data API: danh tính người viết + role riêng cho từng API (cần StarRocks >= 3.5: xác thực JWT).
 --
 -- 1. Quyền theo NHÓM LDAP: role grp_<nhóm>. Production dùng Ranger + group provider; ở PoC, Security Integration
 --    không đi được với phân quyền native của StarRocks, nên mô phỏng bằng role native gán tay cho từng user.
@@ -8,7 +8,6 @@
 --      dapi_runner   chạy API. Không có quyền dữ liệu nào: mỗi request EXECUTE AS <người gọi>, DAPI cấp IMPERSONATE trên
 --                   từng người khi admin duyệt phiếu yêu cầu của người đó.
 --      dapi_grantor  control plane tạo user native cho người gọi, cấp/thu SELECT trên bảng của API và IMPERSONATE (user_admin).
---      dapi_probe    kiểm định kỳ "nhóm sở hữu còn đủ quyền không": SET ROLE grp_<nhóm> rồi chạy thử LIMIT 0.
 
 -- ---------------------------------------------------------------- quyền theo nhóm LDAP
 CREATE ROLE IF NOT EXISTS grp_admins;
@@ -54,7 +53,4 @@ GRANT user_admin TO USER 'dapi_grantor'@'%';
 SET DEFAULT ROLE ALL TO 'dapi_grantor'@'%';
 -- Cấp quyền trên bảng của catalog ngoài phải SET CATALOG trước, việc này cần USAGE trên catalog (user_admin không đủ)
 GRANT USAGE ON ALL CATALOGS TO USER 'dapi_grantor'@'%';
-CREATE USER IF NOT EXISTS 'dapi_probe'@'%' IDENTIFIED BY '__DAPI_PROBE_PASSWORD__';
-ALTER USER 'dapi_probe'@'%' IDENTIFIED BY '__DAPI_PROBE_PASSWORD__';
-GRANT grp_admins, grp_data_engineers, grp_api_consumers TO USER 'dapi_probe'@'%';
 

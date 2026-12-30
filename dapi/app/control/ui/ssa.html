@@ -13,46 +13,31 @@
     <div class="brand">
       <span class="logo-mark"><i data-i="db"></i></span>
       <div class="brand-text"><b>Self Service Analytic</b><small>DATALAKE · PoC</small></div>
-      <button class="icon-btn round" aria-label="Collapse sidebar"><i data-i="chevron-left"></i></button>
     </div>
 
     <header class="top">
       <nav class="crumb" id="crumb" aria-label="Breadcrumb">Query <i data-i="chevron-right"></i> <b>SQL Editor</b></nav>
       <div class="top-right">
-        <label class="search"><i data-i="search"></i><input placeholder="Search queries, tables, reports…" aria-label="Search"><kbd>Ctrl K</kbd></label>
-        <button class="icon-btn" aria-label="Toggle theme"><i data-i="moon"></i></button>
-        <button class="icon-btn" aria-label="Notifications"><i data-i="bell"></i></button>
-        <button class="user-chip" aria-label="Account"><span class="avatar" id="top-av"></span><b id="top-name"></b><i data-i="chevron-down"></i></button>
+        <span class="user-chip"><span class="avatar" id="top-av"></span><b id="top-name"></b></span>
       </div>
     </header>
 
     <aside class="side">
       <nav class="side-nav" aria-label="Main navigation">
-        <div class="nav-h">Data workspace</div>
-        <a class="nav"><i data-i="grid"></i>Workspace</a>
-        <a class="nav"><i data-i="chart"></i>Reports</a>
-        <a class="nav"><i data-i="compass"></i>Data Discovery</a>
+        <!-- Chỉ các mục chạy được trên PoC. SSA thật giữ nguyên menu của mình và thêm nhóm Data APIs + 3 mục Admin. -->
         <div class="nav-h">Query</div>
         <a class="nav on" href="#/" data-page="editor" aria-current="page"><i data-i="terminal"></i>SQL Editor</a>
-        <a class="nav" data-act="catalog"><i data-i="list-tree"></i>Catalog</a>
-        <a class="nav" data-act="queries"><i data-i="file"></i>Queries</a>
         <a class="nav" data-act="history"><i data-i="history"></i>Query History</a>
-        <a class="nav" href="#/apis" data-page="apis" id="nav-apis" hidden><i data-i="share"></i>Shared APIs</a>
         <div class="nav-h">Data APIs</div>
         <a class="nav" href="#/catalog" data-page="catalog"><i data-i="compass"></i>API Catalog</a>
         <a class="nav" href="#/my-apis" data-page="my-apis"><i data-i="key"></i>My API Access</a>
         <a class="nav" href="#/my-exports" data-page="my-exports" id="nav-exports" hidden><i data-i="download"></i>My Exports</a>
-        <div class="nav-h">Data</div>
-        <a class="nav"><i data-i="table"></i>My Data Table</a>
-        <a class="nav"><i data-i="plug"></i>Connections</a>
-        <a class="nav"><i data-i="branch"></i>Jobs &amp; Pipelines</a>
-        <a class="nav"><i data-i="cpu"></i>Compute</a>
-        <a class="nav"><i data-i="layers"></i>Spark &amp; Flink Apps</a>
-        <div class="nav-h">Admin</div>
-        <a class="nav"><i data-i="users"></i>Users</a>
-        <a class="nav" href="#/admin/requests" data-page="requests" id="nav-requests" hidden><i data-i="chat"></i>API Requests<span class="nav-count" id="nav-req-count" hidden></span></a>
-        <a class="nav" href="#/admin/api-access" data-page="api-access" id="nav-api-access" hidden><i data-i="users"></i>API Access</a>
-        <a class="nav"><i data-i="template"></i>Spark Templates</a>
+        <div id="nav-admin" hidden>
+          <div class="nav-h">Admin</div>
+          <a class="nav" href="#/admin/requests" data-page="requests" id="nav-requests" hidden><i data-i="chat"></i>API Requests<span class="nav-count" id="nav-req-count" hidden></span></a>
+          <a class="nav" href="#/apis" data-page="apis" id="nav-apis" hidden><i data-i="share"></i>Shared APIs</a>
+          <a class="nav" href="#/admin/api-access" data-page="api-access" id="nav-api-access" hidden><i data-i="users"></i>API Access</a>
+        </div>
       </nav>
       <div class="side-foot">
         <span class="avatar dark" id="foot-av"></span>
@@ -81,13 +66,10 @@
             <div class="menu run-menu" id="run-menu" role="menu" hidden></div>
           </span>
           <button class="btn" id="save"><i data-i="save"></i>Save</button>
-          <span class="uses" id="uses"></span>
-          <button class="btn" id="save-as">Save as</button>
           <button class="ghost" id="format"><i data-i="format"></i>Format</button>
-          <button class="ghost" id="history"><i data-i="history"></i>History</button>
-          <button class="ghost" id="export" disabled><i data-i="download"></i>Exports</button>
-          <span class="btn select static">Engine <b>StarRocks</b></span>
+          <button class="ghost" id="export" disabled><i data-i="download"></i>CSV</button>
           <label class="btn select">LIMIT <select id="limit" aria-label="Row limit"><option>100</option><option>500</option><option selected>1000</option><option>5000</option></select></label>
+          <button class="btn share" id="share" hidden><i data-i="share"></i>Share as API</button>
           <div class="more"><button class="icon-btn" id="more" aria-haspopup="menu" aria-label="More actions"><i data-i="more"></i></button><div class="menu" id="menu" role="menu" hidden></div></div>
         </div>
         <div class="code">
@@ -99,12 +81,11 @@
           </div>
         </div>
         <section class="results" id="results" aria-label="Results" hidden></section>
-        <div class="status"><span id="pos">Line 1, column 1</span><span id="kind"></span></div>
+        <div class="status"><span id="pos">Line 1, column 1</span><span class="uses" id="uses"></span><span id="kind"></span></div>
       </section>
     </main>
     <main class="content admin" id="admin-view" hidden></main>
   </div>
-  <button class="chat-fab" aria-label="Assistant"><i data-i="chat"></i><span class="dot"></span></button>
   <div id="modal-root"></div>
   <div id="toast-root" class="toast-root" aria-live="polite"></div>
   <script src="/portal/static/ssa.js"></script>

@@ -1,4 +1,5 @@
-"""Keycloak Admin API, qua service account dapi-control (realm-management: manage-clients, view-clients).
+"""Keycloak Admin API, qua service account dapi-control (realm-management: manage-clients, view-clients)
+của realm client S.CLIENT_REALM, tách khỏi realm người dùng (S.REALM).
 
 Người dùng gọi API bằng OAuth2 client_credentials: mỗi client là một client Keycloak confidential, chỉ bật
 client_credentials, token sống ngắn (CLIENT_TOKEN_LIFESPAN_SEC), audience "dapi-api" (client scope dùng chung
@@ -27,7 +28,7 @@ class KeycloakAdmin:
     async def _get_token(self, force: bool = False) -> str:
         if not force and self._token and time.time() < self._exp - 30:
             return self._token
-        r = await http.post(f"{S.OIDC_INTERNAL}/token", data={"grant_type": "client_credentials"},
+        r = await http.post(S.CLIENT_REALM_TOKEN_URL, data={"grant_type": "client_credentials"},
                             auth=(S.CONTROL_CLIENT_ID, S.CONTROL_CLIENT_SECRET))
         if r.status_code != 200:
             raise KeycloakError(f"dapi-control could not obtain a token: HTTP {r.status_code}")
@@ -36,7 +37,7 @@ class KeycloakAdmin:
         return self._token
 
     async def _req(self, method: str, path: str, **kw) -> httpx.Response:
-        url = f"{S.KC_INTERNAL}/admin/realms/{S.REALM}{path}"
+        url = S.CLIENT_REALM_ADMIN_URL + path
         try:
             for attempt in (0, 1):
                 token = await self._get_token(force=attempt == 1)

@@ -1,4 +1,4 @@
-"""Data API Platform — control plane (portal quản trị).
+"""Data API — control plane (portal quản trị).
 
   uvicorn app.control.app:app --port 8095 --workers 1    (1 worker: các job nền chạy đúng một bản)
 """
@@ -38,11 +38,12 @@ async def lifespan(app: FastAPI):
     yield
     for t in tasks:
         t.cancel()
+    await xp.close()
     await db.pool.close()
     await http.aclose()
 
 
-app = FastAPI(title="Data API Platform", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+app = FastAPI(title="Data API", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
 
 @app.middleware("http")
@@ -92,11 +93,6 @@ async def overview(user: User = Depends(require("api.read"))) -> dict:
     for r in await db.fetch("SELECT name, health_detail FROM api WHERE status = 'published' AND health = 'error'"):
         alerts.append({"level": "error", "text": f"{r['name']} failed its health check: {r['health_detail']}",
                        "link": f"#/apis/{r['name']}"})
-    for r in await db.fetch("SELECT name, owner_group, owner_access, owner_access_detail FROM api "
-                            "WHERE status = 'published' AND owner_access IN ('lost', 'unassigned')"):
-        text = (f"{r['name']}: owner group {r['owner_group']} has lost access to the data. Transfer ownership."
-                if r["owner_access"] == "lost" else f"{r['name']} has no owner group")
-        alerts.append({"level": "warn", "text": text, "link": f"#/apis/{r['name']}"})
     for r in await db.fetch("""
             SELECT a.name, (SELECT count(DISTINCT u.username) FROM usage_event u WHERE u.api_name = a.name
                             AND u.ts > now() - interval '7 days' AND u.status < 400) AS callers

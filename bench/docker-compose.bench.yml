@@ -29,14 +29,15 @@ services:
       API_RELOAD_INTERVAL_SEC: "60"
       API_RELOAD_PROBE: "false"
       BENCH_METRICS: "true"
-      # Ngân sách response (main.py, plan_page). BENCH_BUDGET_MB=0 BENCH_PAGE_CAP_MB=0 = tắt, như trước khi có
+      # Ngân sách response và trần một response (main.py). BENCH_BUDGET_MB=0 BENCH_PAGE_CAP_MB=0 = tắt, như trước khi có
       RESPONSE_BUDGET_MB: ${BENCH_BUDGET_MB:-130}
-      RESPONSE_PAGE_CAP_MB: ${BENCH_PAGE_CAP_MB:-25}
+      RESPONSE_MAX_MB: ${BENCH_PAGE_CAP_MB:-25}
       LOG_LEVEL: WARNING
       # ?disposition=export (profile export: cần minio + bench-redis + export-worker). Tắt thì tham số không có.
       EXPORT_ENABLED: ${BENCH_EXPORT:-false}
       <<: &bench-export
         EXPORT_REDIS_URL: redis://poc-bench-redis:6379/0
+        EXPORT_DB_URL: postgresql://postgres@poc-bench-pg:5432/postgres
         EXPORT_S3_ENDPOINT: http://poc-bench-minio:9000
         EXPORT_S3_ACCESS_KEY: benchadmin
         EXPORT_S3_SECRET_KEY: benchadmin-secret
@@ -58,6 +59,28 @@ services:
     networks: [poc]
     profiles: [export]
 
+  # Bảng export_job (stack thật: dapi-db, portal tạo bảng). Không mật khẩu, dữ liệu trong RAM: chỉ để bench.
+  bench-pg:
+    image: postgres:18-alpine
+    container_name: poc-bench-pg
+    restart: "no"
+    environment: {POSTGRES_HOST_AUTH_METHOD: trust}
+    tmpfs: ["/var/lib/postgresql"]
+    healthcheck: {test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"], interval: 1s, retries: 30}
+    networks: [poc]
+    profiles: [export]
+
+  bench-pg-init:
+    image: poc-data-api/dapi:bench
+    container_name: poc-bench-pg-init
+    restart: "no"
+    depends_on: {bench-pg: {condition: service_healthy}}
+    command: ["python", "-c", "import psycopg; from app.export import DB_URL, JOB_SCHEMA; psycopg.connect(DB_URL, autocommit=True).execute(JOB_SCHEMA)"]
+    environment: {<<: *bench-export}
+    volumes: ["../dapi/app:/app/app:ro"]
+    networks: [poc]
+    profiles: [export]
+
   # Worker export như dapi-export-worker nhưng chạy bằng root (bảng bench.* không có policy Ranger cho user khác):
   # đo chi phí CTAS + INSERT INTO FILES, không đo kiểm quyền. EXPORT_WORKER_CONCURRENCY = số job chạy cùng lúc.
   export-worker:
@@ -65,7 +88,7 @@ services:
     container_name: poc-bench-export-worker
     restart: "no"
     command: ["python", "-m", "app.export_worker"]
-    depends_on: [bench-redis, minio-init]
+    depends_on: [bench-redis, bench-pg-init, minio-init]
     environment:
       <<: *bench-export
       STARROCKS_HOST: starrocks

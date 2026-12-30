@@ -4,7 +4,8 @@
 #                                                                    └─► dapi-redis (chính sách, rate limit, hàng đợi export)
 #   dapi-export-worker: 2 pod cố định, mỗi pod EXPORT_WORKER_CONCURRENCY khe (tổng cả cụm = 2 × số khe)
 #
-# Keycloak, MinIO, StarRocks (qua sr-relay) vẫn chạy ngoài cluster: up.sh tạo Service không selector trỏ tới IP của
+# dapi-api (chỉ khi có export) và worker ghi job vào Postgres (bảng export_job, database dapi_k8s riêng của cluster).
+# Postgres, Keycloak, MinIO, StarRocks vẫn chạy ngoài cluster: up.sh tạo Service không selector trỏ tới IP của
 # chúng. Portal không chạy ở đây (giữ 1 bản ở compose); bộ API là ConfigMap dapi-apis chép từ var/apis.
 # dapi-redis/redis ở đây là BẢN RIÊNG của cluster (không dùng chung dapi-redis của compose): up.sh chép chính sách
 # của một client sang để chạy tải, bộ đếm rate limit và hàng đợi export của compose không bị đụng.
@@ -14,11 +15,20 @@ metadata:
   name: dapi
 ---
 # ---------------------------------------------------------------- Redis của cluster
+# Chính sách, bộ đếm hạn mức, hàng đợi export: lưu đĩa (AOF, ghi xuống mỗi giây), pod dựng lại thì đọc lại như cũ.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: dapi-redis, namespace: dapi}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 1Gi}}
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata: {name: dapi-redis, namespace: dapi}
 spec:
   replicas: 1
+  strategy: {type: Recreate}      # không bao giờ hai Redis cùng ghi một AOF
   selector: {matchLabels: {app: dapi-redis}}
   template:
     metadata: {labels: {app: dapi-redis}}
@@ -26,9 +36,19 @@ spec:
       containers:
         - name: redis
           image: redis:7.4-alpine
-          args: ["redis-server", "--maxmemory", "128mb", "--maxmemory-policy", "noeviction"]
+          args: ["redis-server", "--maxmemory", "128mb", "--maxmemory-policy", "noeviction",
+                 "--appendonly", "yes", "--appendfsync", "everysec"]
           ports: [{containerPort: 6379}]
-          resources: {requests: {cpu: 50m, memory: 64Mi}, limits: {memory: 192Mi}}
+          # Gấp đôi maxmemory: lúc gộp lại AOF, Redis fork và có thể cần thêm gần bằng lượng dữ liệu
+          resources: {requests: {cpu: 50m, memory: 64Mi}, limits: {memory: 256Mi}}
+          # Đang đọc lại AOF thì PING trả LOADING (mã thoát vẫn 0): phải so đúng chữ PONG
+          readinessProbe:
+            exec: {command: [sh, -c, "redis-cli ping | grep -q PONG"]}
+            periodSeconds: 5
+          volumeMounts: [{name: data, mountPath: /data}]
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: dapi-redis}
 ---
 apiVersion: v1
 kind: Service
@@ -87,10 +107,12 @@ spec:
             - name: STARROCKS_PASSWORD
               valueFrom: {secretKeyRef: {name: dapi-secrets, key: DAPI_RUNNER_PASSWORD}}
             - {name: STARROCKS_IMPERSONATE, value: "true"}
-            # Kết nối tới StarRocks của cả cụm = số pod × (POOL_SIZE + USER_POOL_SIZE × số người gọi đang hoạt động):
-            # maxReplicas của HPA phải tính theo ngân sách kết nối của StarRocks, không theo CPU của node
-            - {name: STARROCKS_USER_POOL_SIZE, value: "4"}
-            - {name: STARROCKS_POOL_SIZE, value: "8"}
+            # Kết nối tới StarRocks của cả cụm = số pod × POOL_SIZE, không phụ thuộc số người gọi (4 × 16 = 64; lúc
+            # rolling update thêm 1 pod). Quản trị StarRocks chặn thêm bằng max_user_connections của dapi_runner: đặt cao
+            # hơn số này, chừa cho worker export. maxReplicas của HPA phải tính theo ngân sách kết nối đó
+            - {name: STARROCKS_POOL_SIZE, value: "16"}
+            # Request đang xử lý cùng lúc của một người gọi, đếm chung mọi pod trong dapi-redis; vượt thì 429
+            - {name: CALLER_MAX_CONCURRENCY, value: "8"}
             - {name: STARROCKS_POOL_IDLE_SEC, value: "600"}
             - {name: STARROCKS_POOL_RECYCLE_SEC, value: "1800"}
             - {name: STARROCKS_SSL_CA, value: /ca/ca.crt}
@@ -104,7 +126,7 @@ spec:
             - {name: AUTH_MODE, value: jwt}
             - name: OIDC_ISSUER
               valueFrom: {configMapKeyRef: {name: dapi-config, key: OIDC_ISSUER}}
-            - {name: OIDC_JWKS_URL, value: "http://keycloak:8080/realms/poc/protocol/openid-connect/certs"}
+            - {name: OIDC_JWKS_URL, value: "http://keycloak:8080/realms/dapi/protocol/openid-connect/certs"}
             - {name: OIDC_AUDIENCE, value: dapi-api}
             - {name: POLICY_REDIS_URL, value: "redis://dapi-redis:6379/0"}
             # Chỉ tin X-Real-IP do pod ingress-nginx ghi. Tên này là Service headless (up.sh tạo) -> IP các pod
@@ -113,6 +135,9 @@ spec:
             - name: DAPI_PUBLIC_API_URL
               valueFrom: {configMapKeyRef: {name: dapi-config, key: DAPI_PUBLIC_API_URL}}
             - {name: EXPORT_ENABLED, value: "true"}
+            - name: DAPI_JOBS_DB_PASSWORD
+              valueFrom: {secretKeyRef: {name: dapi-secrets, key: DAPI_JOBS_DB_PASSWORD}}
+            - {name: EXPORT_DB_URL, value: "postgresql://dapi_jobs:$(DAPI_JOBS_DB_PASSWORD)@postgres:5432/dapi_k8s"}
             - {name: EXPORT_S3_ENDPOINT, value: "http://minio:9000"}
             - {name: EXPORT_S3_BUCKET, value: dapi-results}
             - {name: EXPORT_S3_ACCESS_KEY, value: dapi-export}
@@ -228,6 +253,9 @@ spec:
             - name: DAPI_EXPORTER_PASSWORD
               valueFrom: {secretKeyRef: {name: dapi-secrets, key: DAPI_EXPORTER_PASSWORD}}
             - {name: POLICY_REDIS_URL, value: "redis://dapi-redis:6379/0"}
+            - name: DAPI_JOBS_DB_PASSWORD
+              valueFrom: {secretKeyRef: {name: dapi-secrets, key: DAPI_JOBS_DB_PASSWORD}}
+            - {name: EXPORT_DB_URL, value: "postgresql://dapi_jobs:$(DAPI_JOBS_DB_PASSWORD)@postgres:5432/dapi_k8s"}
             - {name: EXPORT_ENABLED, value: "true"}
             - {name: EXPORT_WORKER_CONCURRENCY, value: "2"}
             - {name: EXPORT_DRAIN_SEC, value: "300"}

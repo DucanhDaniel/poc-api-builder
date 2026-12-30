@@ -43,7 +43,8 @@ async def consume_forever() -> None:
                 ts = dt.datetime.fromtimestamp(float(f.get("ts", 0)), dt.timezone.utc)
                 rows.append((ts, f.get("rid"), f.get("user") or None, f.get("cid") or None, f.get("api") or None,
                              int(f.get("st", 0)), f.get("code") or None, float(f.get("ms", 0)), f.get("ip"),
-                             f.get("cache") or None))
+                             f.get("cache") or None, _num(f.get("rows"), int), _num(f.get("bytes"), int),
+                             *(_num(f.get(f"{s}_ms")) for s in ("wait", "sql", "fetch", "render", "send"))))
                 if f.get("cid") and int(f.get("st", 0)) < 400:
                     last_used[f["cid"]] = max(ts, last_used.get(f["cid"], ts))
             async with db.pool.connection() as c:
@@ -51,7 +52,8 @@ async def consume_forever() -> None:
                     async with c.cursor() as cur:
                         await cur.executemany(
                             "INSERT INTO usage_event (ts, request_id, username, client_id, api_name, status, code, "
-                            "ms, ip, cache) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)", rows)
+                            "ms, ip, cache, rows, bytes, wait_ms, sql_ms, fetch_ms, render_ms, send_ms) "
+                            "VALUES (" + ", ".join(["%s"] * 17) + ")", rows)
                         for cid, ts in last_used.items():
                             await cur.execute("UPDATE user_client SET last_used_at = GREATEST(last_used_at, %s) "
                                               "WHERE client_id = %s", (ts, cid))
@@ -61,6 +63,10 @@ async def consume_forever() -> None:
         except Exception:  # noqa: BLE001 - không để vòng đọc chết
             log.exception("Lỗi khi ghi usage, thử lại sau 3s")
             await asyncio.sleep(3)
+
+
+def _num(v: str | None, cast=float):
+    return cast(v) if v else None
 
 
 def _where(hours: int, username: str, api: str) -> tuple[str, list]:
@@ -118,7 +124,8 @@ async def events(limit: int = 100, username: str = "", api: str = "", errors_onl
                  user: User = Depends(require("usage.read"))) -> dict:
     limit = max(1, min(limit, 500))
     rows = await db.fetch("""
-        SELECT ts, request_id, username, client_id, api_name, status, code, ms, ip, cache FROM usage_event
+        SELECT ts, request_id, username, client_id, api_name, status, code, ms, ip, cache, rows, bytes,
+               wait_ms, sql_ms, fetch_ms, render_ms, send_ms FROM usage_event
         WHERE (%s = '' OR username = %s) AND (%s = '' OR api_name = %s) AND (NOT %s OR status >= 400)
         ORDER BY ts DESC LIMIT %s""", username, username, api, api, errors_only, limit)
     return {"items": rows}

@@ -1,15 +1,11 @@
-# Benchmark E6 (xuất file, bench/README.md): chọn số dòng bằng n. 50 cột (số, ngày, giờ, chuỗi ngắn, 4 chuỗi 128 ký tự). max_limit chỉ để đo.
+# Benchmark E6 (xuất file, bench/README.md): chọn số dòng bằng n. 50 cột (số, ngày, giờ, chuỗi ngắn, 4 chuỗi 128 ký tự). Số dòng rất cao chỉ để đo.
 name: bench_wide_n
 path: /v1/bench/wide-n
 group: bench
 owner: bench
 summary: Benchmark, bảng rộng 50 cột
 timeout_sec: 300
-default_limit: 1000
-max_limit: 500000
 cache_ttl_sec: 0
-pagination:
-  key: id
 params:
   n:
     type: int

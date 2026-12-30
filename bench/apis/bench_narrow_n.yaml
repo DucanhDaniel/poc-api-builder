@@ -1,15 +1,11 @@
-# Benchmark E6 (xuất file, bench/README.md): chọn số dòng bằng n. 5 cột. max_limit rất cao chỉ để đo, KHÔNG dùng ở môi trường thật.
+# Benchmark E6 (xuất file, bench/README.md): chọn số dòng bằng n. 5 cột. Số dòng rất cao chỉ để đo.
 name: bench_narrow_n
 path: /v1/bench/narrow-n
 group: bench
 owner: bench
 summary: Benchmark, bảng hẹp 5 cột
 timeout_sec: 300
-default_limit: 1000
-max_limit: 2000000
 cache_ttl_sec: 0
-pagination:
-  key: id
 params:
   n:
     type: int

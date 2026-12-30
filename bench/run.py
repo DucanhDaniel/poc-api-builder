@@ -172,7 +172,7 @@ def limits() -> dict:
     cmd = json.loads(cmd)
     env = dict(e.split("=", 1) for e in json.loads(docker("inspect", "-f", "{{json .Config.Env}}", CONTAINER) or "[]"))
     return {"mem_mb": int(mem) // 1048576, "cpus": int(cpu) / 1e9, "workers": int(cmd[cmd.index("--workers") + 1]),
-            "budget_mb": float(env.get("RESPONSE_BUDGET_MB", "0")), "page_cap_mb": float(env.get("RESPONSE_PAGE_CAP_MB", "0"))}
+            "budget_mb": float(env.get("RESPONSE_BUDGET_MB", "0")), "page_cap_mb": float(env.get("RESPONSE_MAX_MB", "0"))}
 
 
 # ------------------------------------------------------------------ E3
@@ -272,43 +272,28 @@ def e4(args) -> None:
 # ------------------------------------------------------------------ E5
 
 
-def _next_cursor(body: bytes) -> str | None:
-    """next_cursor nằm cuối body JSON: đọc đuôi thay vì parse cả trang 25 MB."""
-    i = body.rfind(b'"next_cursor":')
-    if i < 0:
-        return None
-    v = body[i + 14:].rstrip(b"}").strip()
-    return None if v == b"null" else v.strip(b'"').decode()
-
-
 def fetch_job(api: str, want: int) -> dict:
-    """Một client cần `want` dòng: gọi trang đầu với limit=want, trang bị thu nhỏ thì kéo tiếp bằng cursor tới khi
-    đủ hoặc hết dữ liệu. 503 OVERLOADED: chờ Retry-After rồi thử lại (như Envoy/client gửi lại). Lỗi khác: dừng."""
+    """Một client cần `want` dòng, gọi một lần. 503 OVERLOADED: chờ Retry-After rồi thử lại (như Envoy/client gửi lại).
+    Lỗi khác (vd 422 RESULT_TOO_LARGE): dừng."""
     t0 = time.perf_counter()
-    got, pages, retries, trimmed, cursor, err = 0, 0, 0, 0, None, None
-    while got < want:
-        path = f"/v1/bench/{api}?limit={want - got}" + (f"&cursor={cursor}" if cursor else "")
-        r = get(path)
+    got, retries, err = 0, 0, None
+    while True:
+        r = get(f"/v1/bench/{api}?limit={want}")
         if r["status"] == 503 and r["headers"].get("x-error-code") == "OVERLOADED" and retries < 100:
             retries += 1
             time.sleep(float(r["headers"].get("retry-after", "1")))
             continue
-        if r["status"] != 200:
+        if r["status"] == 200:
+            got = int(r["headers"].get("x-row-count", 0))
+        else:
             err = f"{r['status']} {r.get('error') or r['body'][:120].decode(errors='replace')}"
-            break
-        pages += 1
-        got += int(r["headers"].get("x-row-count", 0))
-        trimmed += bool(r["headers"].get("x-page-trimmed"))
-        cursor = _next_cursor(r["body"])
-        if not cursor:
-            break
-    return {"api": api, "want": want, "rows": got, "pages": pages, "retries": retries, "trimmed": trimmed,
-            "ms": (time.perf_counter() - t0) * 1000, "error": err}
+        break
+    return {"api": api, "want": want, "rows": got, "retries": retries, "ms": (time.perf_counter() - t0) * 1000, "error": err}
 
 
 def e5(args) -> None:
     """Tải hỗn hợp: mỗi nhóm `api:số dòng:số luồng` chạy vòng kín `rounds` việc (fetch_job), cùng lúc với một probe
-    request nhỏ (narrow limit=10, mỗi 50 ms). Đo: việc xong bao lâu, bao nhiêu trang/lần thử lại, OOM, RAM."""
+    request nhỏ (narrow limit=10, mỗi 50 ms). Đo: việc xong bao lâu, bao nhiêu lần thử lại, OOM, RAM."""
     groups = [(a, int(n), int(t)) for a, n, t in (s.split(":") for s in args.mix.split(","))]
     lim = limits()
     print(f"limits={lim}  mix={args.mix} rounds={args.rounds}")
@@ -341,15 +326,13 @@ def e5(args) -> None:
                                 if pfails else "")
     save("e5", {"mix": args.mix, "rounds": args.rounds, "wall_s": wall, "jobs": results, "probe_ms": plat,
                 "probe_fail": pfail, "cgroup_peak_kb": peak, "state": state, "limits": lim})
-    print(f"{'nhóm':<16} {'việc':>4} {'lỗi':>4} {'p50 s':>6} {'p95 s':>6} {'trang/việc':>10} {'thu nhỏ':>7} "
-          f"{'thử lại':>7}  lỗi")
+    print(f"{'nhóm':<16} {'việc':>4} {'lỗi':>4} {'p50 s':>6} {'p95 s':>6} {'thử lại':>7}  lỗi")
     for a, n, _t in groups:
         js = [j for j in results if j["api"] == a and j["want"] == n]
         ok = [j for j in js if not j["error"]]
         lat = [j["ms"] / 1000 for j in ok]
         errs = sorted({j["error"][:60] for j in js if j["error"]})
         print(f"{a + ':' + str(n):<16} {len(js):>4} {len(js) - len(ok):>4} {pct(lat, 50):>6.1f} {pct(lat, 95):>6.1f} "
-              f"{statistics.mean(j['pages'] for j in ok) if ok else 0:>10.1f} {sum(j['trimmed'] for j in ok):>7} "
               f"{sum(j['retries'] for j in js):>7}  {'; '.join(errs)[:80]}")
     rows = sum(j["rows"] for j in results if not j["error"])
     print(f"tổng: {rows / wall:,.0f} dòng/s, {wall:.1f} s; RAM đỉnh {(peak or 0) / 1024:.0f} MB; "

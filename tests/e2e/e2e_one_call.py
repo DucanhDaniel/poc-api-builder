@@ -30,7 +30,7 @@ assert st == 200, c
 st, t, _ = call("POST", "https://netserve:9443/oauth/token", {"grant_type": "client_credentials",
                 "client_id": c["client_id"], "client_secret": c["client_secret"]}, form=True)
 st, d, hd = call("GET", "https://netserve:9443" + path, token=t["access_token"])
-print("HTTP", st, "rows", len(d.get("items", [])), "has_more", d.get("has_more"))
+print("HTTP", st, "rows", len(d.get("items", [])))
 print("first row", json.dumps((d.get("items") or [None])[0], ensure_ascii=False))
 for k in ("X-DAPI-Usage", "RateLimit-Remaining", "X-Row-Count", "Server-Timing"):
     print(k + ":", hd.get(k))

@@ -92,8 +92,9 @@ def clear_bucket() -> None:
 def timings(ids: list[str]) -> dict[str, dict]:
     if not ids:
         return {}
-    out = subprocess.run(["docker", "exec", "poc-bench-redis", "redis-cli", "--raw", "MGET",
-                          *[f"dapi:export:job:{i}" for i in ids]], capture_output=True, text=True, check=True)
+    lst = ",".join(f"'{i}'" for i in ids)
+    out = subprocess.run(["docker", "exec", "poc-bench-pg", "psql", "-U", "postgres", "-Atc",
+                          f"SELECT doc FROM export_job WHERE id IN ({lst})"], capture_output=True, text=True, check=True)
     jobs = [json.loads(line) for line in out.stdout.splitlines() if line.startswith("{")]
     return {j["id"]: j for j in jobs}
 

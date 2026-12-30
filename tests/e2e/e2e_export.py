@@ -47,7 +47,7 @@ T = t["access_token"]
 sep = "&" if "?" in path else "?"
 
 # 1. inline: tham chiếu
-st, inline, _ = call("GET", API + path + sep + "limit=10000", token=T)
+st, inline, _ = call("GET", API + path, token=T)
 check("inline", st == 200, f"HTTP {st}, {len(inline.get('items', []))} dòng")
 rows_inline = inline.get("items", [])
 time.sleep(GAP)

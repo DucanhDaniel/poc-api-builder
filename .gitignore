@@ -13,3 +13,4 @@ __pycache__/
 
 # Bản sao lưu volume (StarRocks trước khi nâng cấp)
 .backup/
+data

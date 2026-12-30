@@ -1,19 +1,24 @@
-# Benchmark: SQL trả cột khác thứ tự khai báo + thừa cột, framework tự bọc keyset 2 cột (bench/golden.py)
+# Benchmark: SQL trả cột khác thứ tự khai báo + thừa cột, LIMIT là tham số (chạy giao thức text) (bench/golden.py)
 name: bench_reorder
 path: /v1/bench/reorder
 group: bench
 owner: bench
-summary: Benchmark, cột đảo thứ tự, keyset bọc
+summary: Benchmark, cột đảo thứ tự, LIMIT là tham số
 timeout_sec: 30
-default_limit: 100
-max_limit: 100
 cache_ttl_sec: 0
-pagination:
-  key: [d, id]
+params:
+  after:
+    type: int
+    default: 0
+  limit:
+    type: int
+    default: 100
+    ge: 1
+    le: 100
 response:
   d: date
   id: int
   s: str
   dec_f: float
 sql: |
-  SELECT vb, dec_f, s, id, ti, d FROM default_catalog.bench.types
+  SELECT vb, dec_f, s, id, ti, d FROM default_catalog.bench.types WHERE id > :after ORDER BY id LIMIT :limit

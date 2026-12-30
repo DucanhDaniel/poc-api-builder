@@ -5,12 +5,16 @@ group: bench
 owner: bench
 summary: Benchmark, các kiểu dữ liệu khó
 timeout_sec: 30
-default_limit: 100
-max_limit: 100
 cache_ttl_sec: 0
-pagination:
-  key: id
-  initial: 0
+params:
+  after:
+    type: int
+    default: 0
+  limit:
+    type: int
+    default: 100
+    ge: 1
+    le: 100
 response:
   id: int
   dec: decimal
@@ -27,5 +31,5 @@ response:
 sql: |
   SELECT id, dec, dec_f, b, ti, li, f, fl, s, d, t, vb
   FROM default_catalog.bench.types
-  WHERE id > :_after
+  WHERE id > :after AND id <= :after + :limit
   ORDER BY id

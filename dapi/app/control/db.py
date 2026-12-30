@@ -5,10 +5,12 @@ File YAML trong apis/ là bản Data API đọc; control plane ghi file khi đă
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
 
-from psycopg import AsyncConnection
+from psycopg import AsyncConnection, sql
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
+
+from app.export import JOB_SCHEMA
 
 from . import settings as S
 
@@ -20,8 +22,7 @@ CREATE TABLE IF NOT EXISTS app_user (
   sub text PRIMARY KEY, username text NOT NULL, name text, email text,
   roles text[] NOT NULL DEFAULT '{}', first_login timestamptz NOT NULL DEFAULT now(), last_login timestamptz);
 
--- API. owner_group: nhóm LDAP chịu trách nhiệm (owner_access*: kết quả kiểm định kỳ nhóm còn đủ quyền đọc không).
--- source_*: nguồn khi đăng từ hệ thống khác (SSA: query đã lưu; source_sql = SQL gốc còn giá trị cứng, để SSA biết
+-- API. source_*: nguồn khi đăng từ hệ thống khác (SSA: query đã lưu; source_sql = SQL gốc còn giá trị cứng, để SSA biết
 -- query đã sửa khác bản API chưa). visible: hiện trong danh mục (phải có tiêu đề + mô tả, catalog.catalog_problem).
 CREATE TABLE IF NOT EXISTS api (
   name text PRIMARY KEY, path text NOT NULL, grp text, owner text, summary text,
@@ -29,7 +30,6 @@ CREATE TABLE IF NOT EXISTS api (
   published_version int, created_by text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
   health text, health_detail text, health_at timestamptz,
-  owner_group text, owner_access text, owner_access_detail text, owner_access_at timestamptz,
   source_system text, source_ref text, source_url text, source_sql text,
   visible boolean NOT NULL DEFAULT false);
 CREATE UNIQUE INDEX IF NOT EXISTS api_path_live ON api(path) WHERE status <> 'retired';
@@ -67,7 +67,9 @@ CREATE TABLE IF NOT EXISTS api_access (
 
 CREATE TABLE IF NOT EXISTS usage_event (
   ts timestamptz NOT NULL, request_id text, username text, client_id text, api_name text,
-  status int NOT NULL, code text, ms real, ip text, cache text);
+  status int NOT NULL, code text, ms real, ip text, cache text,
+  -- ms từng bước: chờ kết nối, StarRocks chạy SQL, nhận dòng, dựng JSON/CSV, gửi cho client (NULL: không có bước đó)
+  rows bigint, bytes bigint, wait_ms real, sql_ms real, fetch_ms real, render_ms real, send_ms real);
 CREATE INDEX IF NOT EXISTS usage_ts ON usage_event (ts);
 CREATE INDEX IF NOT EXISTS usage_api_ts ON usage_event (api_name, ts);
 CREATE INDEX IF NOT EXISTS usage_user_ts ON usage_event (username, ts);
@@ -122,8 +124,21 @@ async def migrate() -> None:
         await c.execute("SELECT pg_advisory_lock(424242)")
         try:
             await c.execute(SCHEMA)
+            await c.execute(JOB_SCHEMA)
+            await _jobs_role(c)
         finally:
             await c.execute("SELECT pg_advisory_unlock(424242)")
+
+
+async def _jobs_role(c: AsyncConnection) -> None:
+    """Role của dapi-api và dapi-export-worker: chỉ đọc/ghi bảng export_job, không thấy quyền, client hay audit."""
+    if not S.JOBS_DB_PASSWORD:     # role do người quản trị Postgres tạo sẵn
+        return
+    role = sql.Identifier(S.JOBS_DB_USER)
+    cur = await c.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (S.JOBS_DB_USER,))
+    verb = "ALTER" if await cur.fetchone() else "CREATE"
+    await c.execute(sql.SQL(verb + " ROLE {} LOGIN PASSWORD {}").format(role, sql.Literal(S.JOBS_DB_PASSWORD)))
+    await c.execute(sql.SQL("GRANT SELECT, INSERT, UPDATE, DELETE ON export_job TO {}").format(role))
 
 
 def _adapt(args: tuple) -> tuple:

@@ -318,6 +318,8 @@ async def review_request(rid: int, body: ReviewIn, request: Request,
 async def _grants(username: Optional[str] = None, api: Optional[str] = None) -> list[dict]:
     return await db.fetch(
         "SELECT g.*, a.path, a.summary, a.status AS api_status, "
+        "(SELECT COALESCE(v.spec->'delivery'->>'mode', 'both') FROM api_version v WHERE v.api_name = a.name "
+        "   AND v.version = a.published_version) AS delivery, "
         "(SELECT max(ts) FROM usage_event u WHERE u.username = g.username AND u.api_name = g.api_name) AS last_call, "
         "(SELECT count(*) FROM usage_event u WHERE u.username = g.username AND u.api_name = g.api_name "
         "   AND u.ts > now() - interval '24 hours') AS calls_24h "

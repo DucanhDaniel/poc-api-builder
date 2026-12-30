@@ -1,9 +1,10 @@
 """E7 (24/12/2026): chia lượt giữa người dùng và hủy job xuất file. Chạy TRONG một container nối mạng bench, cùng mã
-với worker đang chạy (job ghi thẳng vào Redis bench với tên người dùng khác nhau: bench không có guard nên không gọi
+với worker đang chạy (job ghi thẳng vào Postgres + Redis bench với tên người dùng khác nhau: bench không có guard nên không gọi
 qua HTTP được với nhiều người):
 
   docker run --rm --network poc-data-api-net -e PYTHONPATH=/app -e PYTHONDONTWRITEBYTECODE=1 \
     -e EXPORT_REDIS_URL=redis://poc-bench-redis:6379/0 -e EXPORT_S3_ENDPOINT=http://poc-bench-minio:9000 \
+    -e EXPORT_DB_URL=postgresql://postgres@poc-bench-pg:5432/postgres \
     -e EXPORT_S3_ACCESS_KEY=benchadmin -e EXPORT_S3_SECRET_KEY=benchadmin-secret -e EXPORT_ENABLED=true \
     -e API_DIR=/b -e STARROCKS_HOST=starrocks -e STARROCKS_USER=root \
     -v <mã>:/app/app:ro -v ./bench/apis:/b:ro -v ./bench:/bench poc-data-api/dapi:bench \

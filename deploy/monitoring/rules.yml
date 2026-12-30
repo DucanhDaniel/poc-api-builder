@@ -1,0 +1,80 @@
+# Kết luận "đang nghẽn ở đâu" và cảnh báo.
+#
+# dapi:bottleneck:* = 1 khi có dấu hiệu nghẽn ở chỗ đó, 0 khi không. Dấu hiệu lấy từ mã lỗi mà DAPI đã trả và trạng thái
+# đầy/chưa đầy, không so với ngưỡng độ trễ. Số duy nhất phải chọn: CPU process > 85% của 1 nhân (một process Python
+# dùng tối đa khoảng 1 nhân; HPA của k8s đã thêm pod từ 60%).
+#
+# "or vector(0)": chưa có số đo nào (vừa khởi động, chưa có lỗi) thì coi là 0, không để trống.
+groups:
+  - name: dapi-bottleneck
+    rules:
+      # Pod dapi-api: hết CPU, hoặc hết ngân sách RAM cho response lớn (OVERLOADED) -> thêm pod dapi-api
+      - record: dapi:api_cpu_cores:max
+        expr: max(rate(dapi_process_cpu_seconds_total[1m])) or vector(0)
+      - record: dapi:bottleneck:api_pod
+        expr: |
+          clamp_max(
+            (dapi:api_cpu_cores:max > bool 0.85)
+            + ((sum(increase(dapi_pressure_errors_total{where="api_pod"}[2m])) or vector(0)) > bool 0), 1)
+      # StarRocks: báo đầy, câu quá hạn, hoặc câu bị giết vì tài nguyên. Tính cả gọi đồng bộ lẫn job xuất file
+      - record: dapi:starrocks_errors:increase2m
+        expr: sum(increase(dapi_pressure_errors_total{where="starrocks"}[2m])) or vector(0)
+      - record: dapi:bottleneck:starrocks
+        expr: dapi:starrocks_errors:increase2m > bool 0
+      # Một process bận hết pool chung (STARROCKS_POOL_SIZE) quá 5 giây: mọi người gọi rơi vào process đó đều bị ảnh hưởng
+      - record: dapi:bottleneck:connections
+        expr: (sum(increase(dapi_pressure_errors_total{where="connections"}[2m])) or vector(0)) > bool 0
+      # Slot xuất file: có job chờ và không còn slot rảnh (worker chết hết cũng rơi vào đây: 0 slot)
+      - record: dapi:export_slots:sum
+        expr: sum(dapi_export_slots) or vector(0)
+      - record: dapi:export_slots_busy:sum
+        expr: sum(dapi_export_slots_busy) or vector(0)
+      - record: dapi:export_queue_jobs:max
+        expr: max(dapi_export_queue_jobs) or vector(0)
+      - record: dapi:bottleneck:export_slots
+        expr: (dapi:export_queue_jobs:max > bool 0) * (dapi:export_slots_busy:sum >= bool dapi:export_slots:sum)
+
+  - name: dapi-alerts
+    rules:
+      - alert: DapiApiPodSaturated
+        expr: dapi:bottleneck:api_pod == 1
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: Nghẽn ở pod dapi-api
+          description: "Process bận nhất dùng {{ with query \"dapi:api_cpu_cores:max\" }}{{ . | first | value | printf \"%.2f\" }}{{ end }} nhân CPU, hoặc đang trả lỗi OVERLOADED. Thêm pod dapi-api."
+      - alert: DapiStarRocksSaturated
+        expr: dapi:bottleneck:starrocks == 1
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: Nghẽn ở StarRocks
+          description: "Có truy vấn quá hạn, bị từ chối hoặc bị giết vì tài nguyên. Thêm pod DAPI không giúp được, còn làm StarRocks nặng hơn. Xem câu SQL chậm hoặc tải của StarRocks."
+      - alert: DapiCallerConnectionsExhausted
+        expr: dapi:bottleneck:connections == 1
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: Hết kết nối StarRocks trong pool của dapi-api
+          description: "Đang trả lỗi BUSY: mọi kết nối của một process đều bận quá 5 giây, ảnh hưởng mọi người gọi. Ô StarRocks đỏ: xử lý câu SQL chậm trước. Không đỏ: thêm pod dapi-api, hoặc tăng STARROCKS_POOL_SIZE nếu max_user_connections còn chỗ."
+      - alert: DapiExportSlotsFull
+        expr: dapi:bottleneck:export_slots == 1 and on() dapi:export_slots:sum > 0
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: Thiếu slot xuất file
+          description: "Mọi slot đều bận và còn {{ with query \"dapi:export_queue_jobs:max\" }}{{ . | first | value }}{{ end }} job đang chờ. Nếu StarRocks không nghẽn thì thêm worker; nếu StarRocks đang nghẽn thì đừng thêm."
+      - alert: DapiExportNoWorker
+        expr: dapi:export_slots:sum == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: Không có worker xuất file nào đang chạy
+          description: "Job xuất file sẽ nằm chờ mãi. Kiểm tra dapi-export-worker."
+      - alert: DapiApiDown
+        expr: (sum(up{job="dapi-api"}) or vector(0)) == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: Không đọc được dapi-api
+          description: "Không có bản dapi-api nào trả lời /metrics."

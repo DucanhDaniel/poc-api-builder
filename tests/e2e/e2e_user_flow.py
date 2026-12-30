@@ -150,7 +150,6 @@ check("token aud includes dapi-api", "dapi-api" in ([claims.get("aud")] if isins
 
 # ---- 6. gọi API
 url = det["example"]["request"]                      # ví dụ trong danh mục: tham số bắt buộc + giá trị đã chạy thử
-url += ("&" if "?" in url else "?") + "limit=3"
 time.sleep(1)
 st, d, hd = call("GET", url, token=tok)
 check("call API (EXECUTE AS user) + X-DAPI-Usage", st == 200 and bool(hd.get('X-DAPI-Usage')), f"rows={len(d.get('items', []))} usage={hd.get('X-DAPI-Usage')} {'' if st == 200 else err(d)}")

@@ -2,14 +2,14 @@
 
 Luồng (bench/RESULTS.md mục 9):
   1. Data API (hoặc portal, khi người dùng bấm Export trong SSA) kiểm quyền gọi API như thường, dựng SQL của API với
-     tham số, ghi job vào Redis (PENDING) và đẩy vào hàng đợi.
+     tham số, ghi job vào Postgres (PENDING) rồi đẩy id vào hàng đợi Redis.
   2. Worker (app/export_worker.py, deployment riêng) lấy job:
        kết nối dapi_runner + EXECUTE AS <người gọi>:  CREATE TABLE dapi_tmp.`<user>@<api>@<job>` AS <SQL>
            -> Ranger kiểm SELECT, lọc dòng, che cột theo người gọi
        kết nối KHÁC của dapi_exporter:  INSERT INTO FILES(s3://<bucket>/<job>/) SELECT * FROM bảng đó; DROP bảng
      rồi ghi danh sách file vào job (SUCCEEDED / FAILED).
   3. Người gọi hỏi GET /jobs/<id>, tải GET /jobs/<id>/files/<n> qua Data API (không mở object storage ra ngoài).
-     File tự xóa sau 1 ngày (luật lifecycle của bucket); job hết hạn trong Redis cùng lúc.
+     File tự xóa sau 1 ngày (luật lifecycle của bucket); job hết hạn cùng lúc.
   4. Hủy (POST /jobs/<id>/cancel, hoặc trong SSA): job đang chờ bị rút khỏi hàng đợi ngay; job đang chạy thì worker
      KILL QUERY câu đang chạy (mỗi tài khoản tự kill được câu của chính nó), xóa bảng tạm và file ghi dở -> CANCELLED.
 
@@ -17,16 +17,16 @@ Chia lượt (24/12): mỗi người một hàng đợi. Khe rảnh của worker
 xoay vòng (người vừa được phục vụ xuống cuối). Một người tạo nhiều job nặng không chặn job của người khác phía sau:
 người mới đến (0 job đang chạy) được khe trống kế tiếp. Không chiếm lại khe đang chạy (job đã chạy thì chạy tới xong).
 
-Redis (dapi-redis, noeviction + AOF):
-  dapi:export:job:<id>          JSON của job, TTL = EXPORT_RESULT_TTL_SEC
+Postgres (bảng export_job) là nguồn chuẩn của job: trạng thái, tham số, danh sách file, nhịp sống của worker, yêu cầu
+hủy. Mọi lần đổi trạng thái là một UPDATE có điều kiện trên trạng thái cũ, nên một id nằm hai lần trong hàng đợi (xếp
+lại sau sự cố) vẫn chỉ chạy một lần. Data API và worker vào bằng role dapi_jobs, chỉ có quyền trên bảng này.
+
+Redis (dapi-redis) chỉ giữ hàng đợi, mất sạch cũng không mất job: worker xếp lại job PENDING không còn trong hàng đợi
+(requeue_lost). Lúc nhận job mà Redis lỗi thì job vẫn được nhận, chờ xếp lại.
   dapi:export:q:<user>          list id đang chờ của một người (trong một người: ai trước chạy trước)
   dapi:export:ring              list người đang có job chờ, theo thứ tự xoay vòng; dapi:export:ring:set: cùng tập đó
   dapi:export:wake              token đánh thức khe rảnh của worker (mỗi job mới một token, giữ tối đa 64)
-  dapi:export:user:<user>       zset id -> thời điểm tạo (danh sách job của người đó)
-  dapi:export:active:<user>     set id đang PENDING/RUNNING (giới hạn số job cùng lúc của một người)
-  dapi:export:running           zset id -> nhịp sống gần nhất của worker: job mồ côi khi worker chết, và đếm số job
-                                đang chạy của từng người khi chia lượt
-  dapi:export:cancel:<id>       có khóa = đã yêu cầu hủy (giá trị: người hủy)
+  dapi:export:run               hash id -> user của job đang chạy: đếm số job đang chạy của từng người khi chia lượt
 """
 
 import asyncio
@@ -34,6 +34,7 @@ import datetime as dt
 import decimal
 import hashlib
 import hmac
+import html
 import json
 import logging
 import os
@@ -44,7 +45,9 @@ import urllib.parse
 from typing import Any, Optional
 
 import httpx
+import psycopg
 import redis.asyncio as aioredis
+from psycopg_pool import AsyncConnectionPool
 
 log = logging.getLogger("data_api.export")
 
@@ -55,6 +58,9 @@ def _bool(name: str, default: str = "false") -> bool:
 
 ENABLED = _bool("EXPORT_ENABLED")
 REDIS_URL = os.getenv("EXPORT_REDIS_URL") or os.getenv("POLICY_REDIS_URL") or os.getenv("DAPI_REDIS_URL", "")
+DB_URL = os.getenv("EXPORT_DB_URL") or os.getenv("DAPI_DB_URL", "")
+DB_POOL_SIZE = int(os.getenv("EXPORT_DB_POOL_SIZE", "4"))              # mỗi process; mở khi cần, rảnh thì đóng
+REQUEUE_AFTER_SEC = 15   # job PENDING già hơn chừng này mà không có trong hàng đợi: xếp lại
 # Kho file (S3 / MinIO). DAPI đọc/ghi bằng S3_ENDPOINT; StarRocks ghi file bằng địa chỉ nó thấy (có thể khác, vd qua
 # tunnel ở môi trường dev tách đôi).
 S3_ENDPOINT = os.getenv("EXPORT_S3_ENDPOINT", "http://minio:9000").rstrip("/")
@@ -73,6 +79,7 @@ QUERY_TIMEOUT_SEC = int(os.getenv("EXPORT_QUERY_TIMEOUT_SEC", "1800"))  # query_
 MAX_ROWS = int(os.getenv("EXPORT_MAX_ROWS", "0"))                       # 0 = không giới hạn
 TMP_DB = os.getenv("EXPORT_TMP_DB", "dapi_tmp")
 TMP_REPLICATION = os.getenv("EXPORT_TMP_REPLICATION", "1")              # bảng tạm sống vài giây: 1 bản là đủ
+LIST_PAGE = 1000   # số file mỗi lần liệt kê (mức tối đa của S3)
 SEP = "@"   # không có trong tên user (USERNAME_RE) -> policy Ranger "{USER}@*" không khớp nhầm bảng người khác
 FORMATS = {"parquet": ("application/vnd.apache.parquet", "parquet"), "csv": ("text/csv; charset=utf-8", "csv")}
 
@@ -80,15 +87,11 @@ PENDING, RUNNING, SUCCEEDED, FAILED, CANCELLED = "PENDING", "RUNNING", "SUCCEEDE
 TERMINAL = (SUCCEEDED, FAILED, CANCELLED)
 _ID_RE = re.compile(r"^[0-9a-f]{16}$")
 
-K_JOB = "dapi:export:job:{}"
 K_UQ = "dapi:export:q:{}"
 K_RING = "dapi:export:ring"
 K_RING_SET = "dapi:export:ring:set"
 K_WAKE = "dapi:export:wake"
-K_USER = "dapi:export:user:{}"
-K_ACTIVE = "dapi:export:active:{}"
-K_RUNNING = "dapi:export:running"
-K_CANCEL = "dapi:export:cancel:{}"
+K_RUN = "dapi:export:run"
 
 
 class ExportError(Exception):
@@ -148,7 +151,64 @@ def decode_args(raw: list[list]) -> tuple:
     return tuple(conv[t](v) for t, v in raw)
 
 
-# --------------------------------------------------------------------------- Redis
+# --------------------------------------------------------------------------- Postgres: bảng job
+
+# doc: JSON của job (text, không phải jsonb: tham số có thể chứa ký tự NUL hay NaN mà jsonb từ chối). Các cột còn lại là
+# phần cần lọc / đổi có điều kiện. expires_at: quá hạn thì coi như không có, worker xóa dòng (purge_expired).
+JOB_SCHEMA = """
+CREATE TABLE IF NOT EXISTS export_job (
+  id text PRIMARY KEY, username text NOT NULL, api_name text NOT NULL,
+  status text NOT NULL CHECK (status IN ('PENDING', 'RUNNING', 'SUCCEEDED', 'FAILED', 'CANCELLED')),
+  created_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz NOT NULL,
+  worker text, heartbeat_at timestamptz, cancel_by text, doc text NOT NULL);
+CREATE INDEX IF NOT EXISTS export_job_user ON export_job (username, created_at DESC);
+CREATE INDEX IF NOT EXISTS export_job_live ON export_job (created_at) WHERE status IN ('PENDING', 'RUNNING');
+CREATE INDEX IF NOT EXISTS export_job_expires ON export_job (expires_at);
+"""
+
+_pool: Optional[AsyncConnectionPool] = None
+_pool_lock = asyncio.Lock()
+
+
+async def _pg() -> AsyncConnectionPool:
+    """Pool mở ở lần dùng đầu: Data API khởi động và phục vụ API đồng bộ không cần Postgres."""
+    global _pool
+    if _pool is None:
+        if not DB_URL:
+            raise ExportError(503, "EXPORT_UNAVAILABLE", "Export is not configured on this server")
+        async with _pool_lock:
+            if _pool is None:
+                p = AsyncConnectionPool(DB_URL, min_size=0, max_size=DB_POOL_SIZE, open=False, timeout=5,
+                                        max_idle=300, reconnect_timeout=5, name="export-jobs",
+                                        check=AsyncConnectionPool.check_connection,
+                                        kwargs={"autocommit": True, "connect_timeout": 3})
+                await p.open()
+                _pool = p
+    return _pool
+
+
+async def close() -> None:
+    global _pool
+    if _pool is not None:
+        p, _pool = _pool, None
+        await p.close()
+
+
+def _db_down(e: psycopg.Error) -> ExportError:
+    log.error("Postgres (export_job) lỗi: %s", e)
+    return ExportError(503, "EXPORT_UNAVAILABLE", "Export job store unavailable", "Retry later")
+
+
+async def _db(sql: str, *args: Any) -> list[tuple]:
+    try:
+        async with (await _pg()).connection() as c:
+            cur = await c.execute(sql, args)
+            return await cur.fetchall() if cur.description else []
+    except psycopg.Error as e:
+        raise _db_down(e) from None
+
+
+# --------------------------------------------------------------------------- Redis: hàng đợi
 
 _redis: Optional[aioredis.Redis] = None
 
@@ -163,47 +223,23 @@ def redis() -> aioredis.Redis:
     return _redis
 
 
-# KEYS: 1 job, 2 hàng đợi của user, 3 user index, 4 active set của user, 5 ring, 6 ring set, 7 wake.
-# ARGV: 1 JSON job, 2 id, 3 TTL, 4 tối đa job chưa xong của một người, 5 tối đa job chờ (mọi người), 6 thời điểm tạo
-# (epoch), 7 user. Trả 0 = đã nhận, 1 = người này đủ job, 2 = hàng đợi đầy.
-_SUBMIT_LUA = """
-local active = redis.call('SMEMBERS', KEYS[4])
-local n = 0
-for _, id in ipairs(active) do
-  if redis.call('EXISTS', 'dapi:export:job:' .. id) == 1 then n = n + 1 else redis.call('SREM', KEYS[4], id) end
-end
-if n >= tonumber(ARGV[4]) then return 1 end
-local waiting = 0
-for _, u in ipairs(redis.call('SMEMBERS', KEYS[6])) do waiting = waiting + redis.call('LLEN', 'dapi:export:q:' .. u) end
-if waiting >= tonumber(ARGV[5]) then return 2 end
-local ttl = tonumber(ARGV[3])
-redis.call('SET', KEYS[1], ARGV[1], 'EX', ttl)
-redis.call('ZADD', KEYS[3], tonumber(ARGV[6]), ARGV[2])
-redis.call('EXPIRE', KEYS[3], ttl)
-redis.call('SADD', KEYS[4], ARGV[2])
-redis.call('EXPIRE', KEYS[4], ttl)
-redis.call('RPUSH', KEYS[2], ARGV[2])
-redis.call('EXPIRE', KEYS[2], ttl)
-if redis.call('SADD', KEYS[6], ARGV[7]) == 1 then redis.call('RPUSH', KEYS[5], ARGV[7]) end
-redis.call('LPUSH', KEYS[7], '1')
-redis.call('LTRIM', KEYS[7], 0, 63)
-return 0
+# Xếp job vào hàng đợi; đã có trong hàng đợi thì thôi. KEYS: 1 hàng đợi của user, 2 ring, 3 ring set, 4 wake.
+# ARGV: 1 id, 2 user. Trả 1 = vừa xếp, 0 = đã có sẵn.
+_ENQUEUE_LUA = """
+if redis.call('LPOS', KEYS[1], ARGV[1]) then return 0 end
+redis.call('RPUSH', KEYS[1], ARGV[1])
+if redis.call('SADD', KEYS[3], ARGV[2]) == 1 then redis.call('RPUSH', KEYS[2], ARGV[2]) end
+redis.call('LPUSH', KEYS[4], '1')
+redis.call('LTRIM', KEYS[4], 0, 63)
+return 1
 """
 
-# Lấy job kế tiếp cho một khe rảnh. KEYS: 1 ring, 2 ring set, 3 running. Người được chọn: ít job đang chạy nhất (đếm
-# theo dapi:export:running), bằng nhau thì người đứng trước trong ring. Lấy xong: người đó xuống cuối ring nếu còn job
-# chờ, hết thì ra khỏi ring. Job lấy ra vào ngay running (cùng lúc, để lần chọn kế tiếp đã đếm nó). Trả id hoặc false.
+# Lấy job kế tiếp cho một khe rảnh. KEYS: 1 ring, 2 ring set, 3 run. Người được chọn: ít job đang chạy nhất (đếm theo
+# dapi:export:run), bằng nhau thì người đứng trước trong ring. Lấy xong: người đó xuống cuối ring nếu còn job chờ, hết
+# thì ra khỏi ring. Job lấy ra vào ngay run (cùng lúc, để lần chọn kế tiếp đã đếm nó). Trả id hoặc false.
 _NEXT_LUA = """
-local t = redis.call('TIME')
-local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
 local running = {}
-for _, id in ipairs(redis.call('ZRANGE', KEYS[3], 0, -1)) do
-  local raw = redis.call('GET', 'dapi:export:job:' .. id)
-  if raw then
-    local u = cjson.decode(raw)['user']
-    if u then running[u] = (running[u] or 0) + 1 end
-  end
-end
+for _, u in ipairs(redis.call('HVALS', KEYS[3])) do running[u] = (running[u] or 0) + 1 end
 while true do
   local best, bestn = nil, nil
   for _, u in ipairs(redis.call('LRANGE', KEYS[1], 0, -1)) do
@@ -216,17 +252,14 @@ while true do
   local id = redis.call('LPOP', q)
   if redis.call('LLEN', q) > 0 then redis.call('RPUSH', KEYS[1], best) else redis.call('SREM', KEYS[2], best) end
   if id then
-    redis.call('ZADD', KEYS[3], now, id)
+    redis.call('HSET', KEYS[3], id, best)
     return id
   end
 end
 """
 
-# Hủy: đặt cờ (worker đang chạy job thấy cờ thì KILL QUERY), rút job khỏi hàng đợi nếu còn chờ.
-# KEYS: 1 hàng đợi của user, 2 ring, 3 ring set, 4 cờ hủy. ARGV: 1 id, 2 user, 3 người hủy, 4 TTL cờ.
-# Trả số job rút ra được (1 = job còn chờ, đã rút; 0 = worker đã lấy job).
-_CANCEL_LUA = """
-redis.call('SET', KEYS[4], ARGV[3], 'EX', tonumber(ARGV[4]))
+# Rút job đã hủy khỏi hàng đợi. KEYS: 1 hàng đợi của user, 2 ring, 3 ring set. ARGV: 1 id, 2 user.
+_REMOVE_LUA = """
 local removed = redis.call('LREM', KEYS[1], 0, ARGV[1])
 if removed > 0 and redis.call('LLEN', KEYS[1]) == 0 then
   redis.call('LREM', KEYS[2], 0, ARGV[2])
@@ -235,6 +268,8 @@ end
 return removed
 """
 
+
+# --------------------------------------------------------------------------- job
 
 def new_job(*, user: str, api: str, sql: str, args: list[Any], fmt: str, params: dict, source: str,
             timeout_sec: int = QUERY_TIMEOUT_SEC) -> dict:
@@ -246,30 +281,113 @@ def new_job(*, user: str, api: str, sql: str, args: list[Any], fmt: str, params:
             "timing": {}, "expires_at": None}
 
 
+async def enqueue(job_id: str, user: str) -> bool:
+    return bool(await redis().eval(_ENQUEUE_LUA, 4, K_UQ.format(user), K_RING, K_RING_SET, K_WAKE, job_id, user))
+
+
 async def submit(job: dict) -> dict:
+    """Ghi job vào Postgres rồi xếp hàng. Đã ghi được là đã nhận: Redis lỗi thì worker xếp lại sau (requeue_lost)."""
     if job["format"] not in FORMATS:
         raise ExportError(400, "INVALID_PARAMS", f"Unsupported format {job['format']!r}", "Use parquet or csv")
-    r = redis()
     try:
-        code = await r.eval(_SUBMIT_LUA, 7, K_JOB.format(job["id"]), K_UQ.format(job["user"]),
-                            K_USER.format(job["user"]), K_ACTIVE.format(job["user"]), K_RING, K_RING_SET, K_WAKE,
-                            json.dumps(job), job["id"], RESULT_TTL_SEC, MAX_ACTIVE_PER_USER, MAX_QUEUE, time.time(),
-                            job["user"])
+        async with (await _pg()).connection() as c, c.transaction():
+            # Một người gửi nhiều job cùng lúc: đếm rồi mới ghi, lần lượt từng job
+            await c.execute("SELECT pg_advisory_xact_lock(hashtext('dapi:export'), hashtext(%s))", (job["user"],))
+            cur = await c.execute("SELECT count(*) FILTER (WHERE username = %s), count(*) FILTER (WHERE status = "
+                                  "'PENDING') FROM export_job WHERE status IN ('PENDING', 'RUNNING') "
+                                  "AND expires_at > now()", (job["user"],))
+            active, waiting = await cur.fetchone()
+            if active >= MAX_ACTIVE_PER_USER:
+                raise ExportError(429, "TOO_MANY_EXPORTS", f"You already have {MAX_ACTIVE_PER_USER} exports running",
+                                  "Wait for one to finish (GET /jobs/<id>)", {"Retry-After": "10"})
+            if waiting >= MAX_QUEUE:
+                raise ExportError(503, "EXPORT_QUEUE_FULL", "Too many exports waiting", "Retry later",
+                                  {"Retry-After": "30"})
+            await c.execute("INSERT INTO export_job (id, username, api_name, status, expires_at, doc) "
+                            "VALUES (%s, %s, %s, %s, now() + make_interval(secs => %s), %s)",
+                            (job["id"], job["user"], job["api"], PENDING, RESULT_TTL_SEC, json.dumps(job)))
+    except psycopg.Error as e:
+        raise _db_down(e) from None
+    try:
+        await enqueue(job["id"], job["user"])
     except aioredis.RedisError as e:
-        log.error("Không ghi được job xuất file: %s", e)
-        raise ExportError(503, "EXPORT_UNAVAILABLE", "Export queue unavailable", "Retry later") from None
-    if code == 1:
-        raise ExportError(429, "TOO_MANY_EXPORTS", f"You already have {MAX_ACTIVE_PER_USER} exports running",
-                          "Wait for one to finish (GET /jobs/<id>)", {"Retry-After": "10"})
-    if code == 2:
-        raise ExportError(503, "EXPORT_QUEUE_FULL", "Too many exports waiting", "Retry later",
-                          {"Retry-After": "30"})
+        log.warning("Job %s đã ghi nhưng chưa xếp hàng được (%s): worker xếp lại sau", job["id"], e)
     return job
 
 
 async def next_job() -> Optional[str]:
-    """Id job kế tiếp theo chia lượt (đã đưa vào running), None nếu không có job chờ."""
-    return await redis().eval(_NEXT_LUA, 3, K_RING, K_RING_SET, K_RUNNING) or None
+    """Id job kế tiếp theo chia lượt (đã đưa vào run), None nếu không có job chờ."""
+    return await redis().eval(_NEXT_LUA, 3, K_RING, K_RING_SET, K_RUN) or None
+
+
+async def release(job_id: str) -> None:
+    """Bỏ job khỏi run (chỉ dùng để chia lượt): Redis lỗi thì requeue_lost dọn sau."""
+    try:
+        await redis().hdel(K_RUN, job_id)
+    except aioredis.RedisError as e:
+        log.warning("Chưa bỏ được job %s khỏi %s: %s", job_id, K_RUN, e)
+
+
+async def claim(job_id: str, worker: str) -> Optional[dict]:
+    """Worker nhận job lấy từ hàng đợi: PENDING -> RUNNING. None: job đã hủy, hết hạn, hoặc worker khác đã nhận."""
+    job = await get(job_id)
+    if not job or job["status"] != PENDING:
+        return None
+    job.update(status=RUNNING, started_at=now_iso(), worker=worker)
+    job["timing"]["queue_ms"] = round((time.time() - job["created_ts"]) * 1000)
+    rows = await _db("UPDATE export_job SET status = 'RUNNING', worker = %s, heartbeat_at = now(), doc = %s, "
+                     "expires_at = now() + make_interval(secs => %s) WHERE id = %s AND status = 'PENDING' "
+                     "RETURNING id", worker, json.dumps(job), RESULT_TTL_SEC, job_id)
+    return job if rows else None
+
+
+async def heartbeat(job: dict) -> None:
+    await _db("UPDATE export_job SET heartbeat_at = now() WHERE id = %s AND status = 'RUNNING' AND worker = %s",
+              job["id"], job["worker"])
+    await redis().hset(K_RUN, job["id"], job["user"])   # Redis vừa mất dữ liệu: chia lượt đếm lại đúng
+
+
+async def cancel_flags(ids: list[str]) -> dict[str, str]:
+    """Job đang chạy đã có người yêu cầu hủy: id -> người hủy."""
+    return dict(await _db("SELECT id, cancel_by FROM export_job WHERE id = ANY(%s) AND cancel_by IS NOT NULL", ids))
+
+
+async def stale_jobs(stale_sec: int) -> list[dict]:
+    """Job RUNNING mà worker không còn báo sống."""
+    return [json.loads(d) for d, in await _db(
+        "SELECT doc FROM export_job WHERE status = 'RUNNING' AND heartbeat_at < now() - make_interval(secs => %s)",
+        stale_sec)]
+
+
+async def requeue_lost() -> int:
+    """Xếp lại job PENDING không có trong hàng đợi (Redis mất dữ liệu, Redis lỗi lúc nhận job, worker chết ngay sau khi
+    lấy id), bỏ job không còn chạy khỏi run. Vô hại khi nhiều worker cùng làm. Trả số job vừa xếp lại."""
+    rows = await _db("SELECT id, username FROM export_job WHERE status = 'PENDING' AND expires_at > now() "
+                     "AND created_at < now() - make_interval(secs => %s) ORDER BY created_at", REQUEUE_AFTER_SEC)
+    n = 0
+    for job_id, user in rows:
+        n += await enqueue(job_id, user)
+    ids = await redis().hkeys(K_RUN)
+    if ids:
+        live = {i for i, in await _db("SELECT id FROM export_job WHERE id = ANY(%s) "
+                                      "AND status IN ('PENDING', 'RUNNING')", ids)}
+        gone = [i for i in ids if i not in live]
+        if gone:
+            await redis().hdel(K_RUN, *gone)
+    return n
+
+
+async def purge_expired() -> int:
+    return len(await _db("DELETE FROM export_job WHERE expires_at < now() RETURNING id"))
+
+
+async def queue_state() -> dict:
+    """Trạng thái hàng đợi của cả cụm: số job chờ, job chờ lâu nhất (giây), số job đang chạy."""
+    (waiting, running, oldest), = await _db(
+        "SELECT count(*) FILTER (WHERE status = 'PENDING'), count(*) FILTER (WHERE status = 'RUNNING'), "
+        "extract(epoch FROM now() - min(created_at) FILTER (WHERE status = 'PENDING'))::float8 "
+        "FROM export_job WHERE status IN ('PENDING', 'RUNNING') AND expires_at > now()")
+    return {"waiting": waiting, "running": running, "oldest_sec": max(0.0, oldest or 0.0)}
 
 
 def mark_cancelled(job: dict, by: str) -> None:
@@ -277,85 +395,77 @@ def mark_cancelled(job: dict, by: str) -> None:
                error={"code": "CANCELLED", "message": f"Cancelled by {by}" if by else "Cancelled"})
 
 
-async def finish(job: dict) -> None:
-    """Job đã tới trạng thái cuối: ghi lại (hạn RESULT_TTL_SEC tính từ lúc xong), nhả chỗ của người đó."""
+async def finish(job: dict, was: str = RUNNING, stale_sec: Optional[int] = None) -> bool:
+    """Job đã tới trạng thái cuối: ghi lại (hạn RESULT_TTL_SEC tính từ lúc xong). False: job không còn ở trạng thái
+    `was` (đã có bên khác kết thúc), không ghi gì. stale_sec: chỉ ghi nếu worker vẫn chưa báo sống lại."""
     job["finished_at"] = now_iso()
     job["expires_at"] = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=RESULT_TTL_SEC)).isoformat(
         timespec="seconds")
-    r = redis()
-    await save(job, ttl=RESULT_TTL_SEC)
-    pipe = r.pipeline(transaction=False)
-    pipe.zrem(K_RUNNING, job["id"])
-    pipe.srem(K_ACTIVE.format(job["user"]), job["id"])
-    await pipe.execute()
+    sql = ("UPDATE export_job SET status = %s, doc = %s, expires_at = now() + make_interval(secs => %s) "
+           "WHERE id = %s AND status = %s AND worker IS NOT DISTINCT FROM %s")
+    args: list[Any] = [job["status"], json.dumps(job), RESULT_TTL_SEC, job["id"], was, job.get("worker")]
+    if stale_sec is not None:
+        sql += " AND heartbeat_at < now() - make_interval(secs => %s)"
+        args.append(stale_sec)
+    done = bool(await _db(sql + " RETURNING id", *args))
+    if done:
+        await release(job["id"])
+    return done
 
 
 async def cancel(job: dict, by: str) -> tuple[dict, bool]:
     """Hủy job. Trả (job, xong_ngay): job còn chờ -> CANCELLED ngay; đang chạy -> worker KILL QUERY rồi ghi CANCELLED
     (thường trong 1-2 giây; bên gọi hỏi lại status_url). Job đã xong: 409."""
-    if job["status"] in TERMINAL:
-        raise ExportError(409, "JOB_FINISHED", f"Job is already {job['status']}", "Nothing to cancel")
-    try:
-        removed = await redis().eval(_CANCEL_LUA, 4, K_UQ.format(job["user"]), K_RING, K_RING_SET,
-                                     K_CANCEL.format(job["id"]), job["id"], job["user"], by, RESULT_TTL_SEC)
-        if not removed:
-            return job, False
-        job = await get(job["id"]) or job
-        mark_cancelled(job, by)
-        await finish(job)
-    except aioredis.RedisError as e:
-        log.error("Không hủy được job %s: %s", job["id"], e)
-        raise ExportError(503, "EXPORT_UNAVAILABLE", "Export queue unavailable", "Retry later") from None
-    return job, True
+    if job["status"] == PENDING:
+        waiting = {**job}
+        mark_cancelled(waiting, by)
+        if await finish(waiting, was=PENDING):
+            try:   # còn sót trong hàng đợi cũng không chạy: claim chỉ nhận job PENDING
+                await redis().eval(_REMOVE_LUA, 3, K_UQ.format(job["user"]), K_RING, K_RING_SET, job["id"],
+                                   job["user"])
+            except aioredis.RedisError as e:
+                log.warning("Chưa rút được job %s khỏi hàng đợi: %s", job["id"], e)
+            return waiting, True
+    if await _db("UPDATE export_job SET cancel_by = %s WHERE id = %s AND status = 'RUNNING' RETURNING id",
+                 by, job["id"]):
+        return await get(job["id"]) or job, False
+    job = await get(job["id"]) or job
+    raise ExportError(409, "JOB_FINISHED", f"Job is already {job['status']}", "Nothing to cancel")
 
 
 async def get(job_id: str) -> Optional[dict]:
     if not valid_id(job_id):
         return None
-    raw = await redis().get(K_JOB.format(job_id))
-    return json.loads(raw) if raw else None
-
-
-async def save(job: dict, ttl: Optional[int] = None) -> None:
-    r = redis()
-    if ttl:
-        await r.set(K_JOB.format(job["id"]), json.dumps(job), ex=ttl)
-    else:
-        await r.set(K_JOB.format(job["id"]), json.dumps(job), keepttl=True)
+    rows = await _db("SELECT doc FROM export_job WHERE id = %s AND expires_at > now()", job_id)
+    return json.loads(rows[0][0]) if rows else None
 
 
 async def list_user(user: str, limit: int = 50) -> list[dict]:
-    r = redis()
-    ids = await r.zrevrange(K_USER.format(user), 0, limit - 1)
-    if not ids:
-        return []
-    raws = await r.mget([K_JOB.format(i) for i in ids])
-    gone = [i for i, raw in zip(ids, raws) if raw is None]
-    if gone:
-        await r.zrem(K_USER.format(user), *gone)
-    return [json.loads(raw) for raw in raws if raw]
+    return [json.loads(d) for d, in await _db("SELECT doc FROM export_job WHERE username = %s AND expires_at > now() "
+                                              "ORDER BY created_at DESC LIMIT %s", user, limit)]
 
 
 async def list_all(limit: int = 200) -> list[dict]:
-    """Cho trang quản trị: mọi job còn hạn (quét khóa, đủ cho PoC)."""
-    r = redis()
-    keys = [k async for k in r.scan_iter(match="dapi:export:job:*", count=500)]
-    raws = await r.mget(keys) if keys else []
-    jobs = [json.loads(x) for x in raws if x]
-    jobs.sort(key=lambda j: j["created_at"], reverse=True)
-    return jobs[:limit]
+    """Cho trang quản trị: mọi job còn hạn."""
+    return [json.loads(d) for d, in await _db("SELECT doc FROM export_job WHERE expires_at > now() "
+                                              "ORDER BY created_at DESC LIMIT %s", limit)]
 
 
 async def wait_done(job_id: str, seconds: float) -> Optional[dict]:
-    """Chờ job xong tối đa `seconds` (hỏi Redis mỗi 0,1-0,5 s: job nhỏ chỉ mất ~0,5 s, hỏi thưa thì người gọi chờ
-    thừa; mỗi lần hỏi là một GET Redis). Trả job mới nhất."""
+    """Chờ job xong tối đa `seconds` (hỏi Postgres mỗi 0,1-0,5 s: job nhỏ chỉ mất ~0,5 s, hỏi thưa thì người gọi chờ
+    thừa; mỗi lần hỏi là một lần đọc theo khóa chính). Trả job mới nhất. Postgres lỗi giữa chừng: thôi chờ, trả bản đọc
+    được gần nhất (hoặc None): job đã nhận rồi, người gọi vẫn phải biết job_id để hỏi lại."""
     deadline = time.monotonic() + max(0.0, seconds)
     delay = 0.1
-    job = await get(job_id)
-    while job and job["status"] not in TERMINAL and time.monotonic() < deadline:
-        await asyncio.sleep(min(delay, max(0.0, deadline - time.monotonic())))
-        delay = min(0.5, delay * 1.5)
+    job = None
+    try:
         job = await get(job_id)
+        while job and job["status"] not in TERMINAL and time.monotonic() < deadline:
+            await asyncio.sleep(min(delay, max(0.0, deadline - time.monotonic())))
+            delay = min(0.5, delay * 1.5)
+            job = await get(job_id) or job
+    except ExportError:
+        pass
     return job
 
 
@@ -421,15 +531,29 @@ def http() -> httpx.AsyncClient:
 
 
 async def list_objects(pfx: str) -> list[dict]:
-    """[{key, size}] dưới tiền tố (một lần gọi: tối đa 1000 file, đủ cho một job)."""
-    url, headers = signed("GET", f"/{S3_BUCKET}", {"list-type": "2", "prefix": pfx})
-    r = await http().get(url, headers=headers)
-    if r.status_code != 200:
-        raise RuntimeError(f"S3 list {pfx}: {r.status_code} {r.text[:200]}")
-    xml = r.text
-    keys = re.findall(r"<Key>([^<]+)</Key>", xml)
-    sizes = re.findall(r"<Size>(\d+)</Size>", xml)
-    return [{"key": k, "size": int(s)} for k, s in zip(keys, sizes)]
+    """[{key, size}] của mọi file dưới tiền tố. S3 trả tối đa 1000 file mỗi lần: đọc tiếp tới hết. Danh sách bị cắt mà
+    không đọc tiếp được thì báo lỗi, không trả thiếu (job sẽ FAILED thay vì SUCCEEDED với kết quả thiếu file)."""
+    out: list[dict] = []
+    token: Optional[str] = None
+    while True:
+        params = {"list-type": "2", "prefix": pfx, "max-keys": LIST_PAGE}
+        if token:
+            params["continuation-token"] = token
+        url, headers = signed("GET", f"/{S3_BUCKET}", params)
+        r = await http().get(url, headers=headers)
+        if r.status_code != 200:
+            raise RuntimeError(f"S3 list {pfx}: {r.status_code} {r.text[:200]}")
+        xml = r.text
+        keys = re.findall(r"<Key>([^<]+)</Key>", xml)
+        sizes = re.findall(r"<Size>(\d+)</Size>", xml)
+        out += [{"key": html.unescape(k), "size": int(s)} for k, s in zip(keys, sizes, strict=True)]
+        if "<IsTruncated>true</IsTruncated>" not in xml:
+            return out
+        m = re.search(r"<NextContinuationToken>([^<]+)</NextContinuationToken>", xml)
+        after = html.unescape(m[1]) if m else None
+        if not after or after == token:
+            raise RuntimeError(f"S3 list {pfx}: truncated after {len(out)} files without a new continuation token")
+        token = after
 
 
 async def delete_objects(pfx: str) -> int:

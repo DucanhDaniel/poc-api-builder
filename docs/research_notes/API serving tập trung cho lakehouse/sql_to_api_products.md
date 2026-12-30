@@ -166,7 +166,7 @@ Closest per family: Tinybird (best endpoint + token + rate-limit UX, but SaaS & 
 
 ### Inferences
 - What is missing in every option for this user: (1) per-consumer data-volume quotas (rows/bytes); (2) a consumer identity that maps to engine-level RLS/CLS (StarRocks RBAC / Ranger) rather than one shared service account; (3) integrated async export (Databricks-style job + presigned chunks) on-prem over StarRocks/Iceberg; (4) catalog integration (OpenMetadata etc.) linking API endpoints to datasets and lineage; (5) unified audit across gateway + engine.
-- A realistic "closest" self-hosted composition: StarRocks (HTTP SQL / Arrow Flight) as execution + an API manager (Fusio/WSO2 APIM/own FastAPI layer) for consumers/quotas + custom async-export service. This matches the repo's existing direction (Fusio, DAB, WSO2 MI, own FastAPI "Data API Platform").
+- A realistic "closest" self-hosted composition: StarRocks (HTTP SQL / Arrow Flight) as execution + an API manager (Fusio/WSO2 APIM/own FastAPI layer) for consumers/quotas + custom async-export service. This matches the repo's existing direction (Fusio, DAB, WSO2 MI, own FastAPI "Data API").
 
 ### Gaps
 - No independent benchmark or analyst report comparing these products on this exact requirement was found.

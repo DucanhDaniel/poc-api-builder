@@ -1,6 +1,10 @@
-"""Chuẩn bị realm "poc" cho Data API Platform (profile dapi). Chạy lại bao nhiêu lần cũng được.
+"""Chuẩn bị Keycloak cho Data API (profile dapi): realm người dùng "poc" + realm client "dapi". Chạy lại bao nhiêu lần cũng được.
 
   docker compose run --rm dapi-keycloak-init
+
+Hai realm tách nhau vì manage-clients có hiệu lực với MỌI client trong realm:
+  KEYCLOAK_REALM (poc)          người dùng, client SSA, dapi-portal. DAPI không có quyền Admin API ở đây.
+  KEYCLOAK_CLIENT_REALM (dapi)  dapi-control, scope dapi-api-audience, các client dapi-<user>. Chưa có thì tạo.
 
 Tạo/cập nhật hai client:
   dapi-portal  Đăng nhập portal (Authorization Code + PKCE S256), có claim "groups" để map vai trò.
@@ -22,6 +26,7 @@ import urllib.request
 
 KC = os.environ.get("KEYCLOAK_INTERNAL_URL", "http://keycloak:8080").rstrip("/")
 REALM = os.environ.get("KEYCLOAK_REALM", "poc")
+CLIENT_REALM = os.environ.get("KEYCLOAK_CLIENT_REALM", "dapi")
 ADMIN_PW = os.environ["KEYCLOAK_ADMIN_PASSWORD"]
 PORTAL_URL = os.environ.get("DAPI_PORTAL_URL", "http://localhost:8095").rstrip("/")
 PORTAL_ID = os.environ.get("DAPI_PORTAL_CLIENT_ID", "dapi-portal")
@@ -77,33 +82,51 @@ def admin_token():
     sys.exit("[dapi-kc] Keycloak không sẵn sàng")
 
 
-def find_client(tok, client_id):
-    st, d, _ = req("GET", f"/admin/realms/{REALM}/clients?clientId={urllib.parse.quote(client_id)}", tok)
+def ensure_client_realm(tok):
+    """Tạo realm client nếu chưa có. Trả token dùng tiếp: token lấy trước lúc tạo chưa có quyền trên realm mới."""
+    st, d, _ = req("GET", f"/admin/realms/{CLIENT_REALM}", tok)
+    if st == 200:
+        return tok
+    if st != 404:
+        sys.exit(f"[dapi-kc] đọc realm {CLIENT_REALM} lỗi HTTP {st}: {d}")
+    st, d, _ = req("POST", "/admin/realms", tok, {
+        "realm": CLIENT_REALM, "displayName": "Data API - API clients", "enabled": True,
+        "sslRequired": "external", "registrationAllowed": False, "resetPasswordAllowed": False,
+        "bruteForceProtected": True, "accessTokenLifespan": 300, "eventsEnabled": True, "eventsExpiration": 604800,
+        "enabledEventTypes": ["CLIENT_LOGIN", "CLIENT_LOGIN_ERROR"]})
+    if st != 201:
+        sys.exit(f"[dapi-kc] tạo realm {CLIENT_REALM} lỗi HTTP {st}: {d}")
+    print(f"[dapi-kc] đã tạo realm {CLIENT_REALM}")
+    return admin_token()
+
+
+def find_client(tok, realm, client_id):
+    st, d, _ = req("GET", f"/admin/realms/{realm}/clients?clientId={urllib.parse.quote(client_id)}", tok)
     if st != 200:
         sys.exit(f"[dapi-kc] tra client {client_id} lỗi HTTP {st}: {d}")
     return d[0] if d else None
 
 
-def upsert_client(tok, rep):
-    cur = find_client(tok, rep["clientId"])
+def upsert_client(tok, realm, rep):
+    cur = find_client(tok, realm, rep["clientId"])
     if cur is None:
-        st, d, _ = req("POST", f"/admin/realms/{REALM}/clients", tok, rep)
+        st, d, _ = req("POST", f"/admin/realms/{realm}/clients", tok, rep)
         if st != 201:
             sys.exit(f"[dapi-kc] tạo {rep['clientId']} lỗi HTTP {st}: {d}")
         print(f"[dapi-kc] đã tạo client {rep['clientId']}")
-        return find_client(tok, rep["clientId"])
+        return find_client(tok, realm, rep["clientId"])
     merged = {**cur, **rep, "attributes": {**cur.get("attributes", {}), **rep.get("attributes", {})}}
     mappers = merged.pop("protocolMappers", None)
-    st, d, _ = req("PUT", f"/admin/realms/{REALM}/clients/{cur['id']}", tok, merged)
+    st, d, _ = req("PUT", f"/admin/realms/{realm}/clients/{cur['id']}", tok, merged)
     if st not in (200, 204):
         sys.exit(f"[dapi-kc] cập nhật {rep['clientId']} lỗi HTTP {st}: {d}")
     # mapper: thêm cái còn thiếu (không động vào mapper khác)
     have = {m["name"] for m in cur.get("protocolMappers", [])}
     for m in mappers or []:
         if m["name"] not in have:
-            req("POST", f"/admin/realms/{REALM}/clients/{cur['id']}/protocol-mappers/models", tok, m)
+            req("POST", f"/admin/realms/{realm}/clients/{cur['id']}/protocol-mappers/models", tok, m)
     print(f"[dapi-kc] đã cập nhật client {rep['clientId']}")
-    return find_client(tok, rep["clientId"])
+    return find_client(tok, realm, rep["clientId"])
 
 
 GROUPS_MAPPER = {
@@ -113,22 +136,22 @@ GROUPS_MAPPER = {
 }
 
 
-def ensure_audience_scope(tok):
+def ensure_audience_scope(tok, realm):
     mapper = {"name": "audience-" + API_AUDIENCE, "protocol": "openid-connect", "protocolMapper": "oidc-audience-mapper",
               "config": {"included.custom.audience": API_AUDIENCE, "access.token.claim": "true",
                          "id.token.claim": "false", "introspection.token.claim": "true"}}
-    st, scopes, _ = req("GET", f"/admin/realms/{REALM}/client-scopes", tok)
+    st, scopes, _ = req("GET", f"/admin/realms/{realm}/client-scopes", tok)
     cur = next((x for x in scopes if x["name"] == AUD_SCOPE), None)
     if cur is None:
-        st, d, _ = req("POST", f"/admin/realms/{REALM}/client-scopes", tok, {
-            "name": AUD_SCOPE, "protocol": "openid-connect", "description": "Audience cho credential Data API Platform",
+        st, d, _ = req("POST", f"/admin/realms/{realm}/client-scopes", tok, {
+            "name": AUD_SCOPE, "protocol": "openid-connect", "description": "Audience cho credential Data API",
             "attributes": {"include.in.token.scope": "false", "display.on.consent.screen": "false"},
             "protocolMappers": [mapper]})
         if st != 201:
             sys.exit(f"[dapi-kc] tạo client scope {AUD_SCOPE} lỗi HTTP {st}: {d}")
         print(f"[dapi-kc] đã tạo client scope {AUD_SCOPE} (aud={API_AUDIENCE})")
     elif not any(m.get("protocolMapper") == "oidc-audience-mapper" for m in cur.get("protocolMappers", [])):
-        req("POST", f"/admin/realms/{REALM}/client-scopes/{cur['id']}/protocol-mappers/models", tok, mapper)
+        req("POST", f"/admin/realms/{realm}/client-scopes/{cur['id']}/protocol-mappers/models", tok, mapper)
         print(f"[dapi-kc] bổ sung mapper audience cho {AUD_SCOPE}")
 
 
@@ -138,24 +161,24 @@ SSA_ID = "ssa-sim"
 SSA_SECRET = os.environ.get("SSA_SIM_CLIENT_SECRET", "")
 
 
-def ensure_user_audience_scope(tok):
+def ensure_user_audience_scope(tok, realm):
     """Token NGƯỜI DÙNG (portal, SSA) mang aud "starrocks" (StarRocks nhận để đăng nhập user JWT) và "dapi-portal"
     (control plane nhận khi SSA chuyển token sang). Trả id của scope."""
-    st, scopes, _ = req("GET", f"/admin/realms/{REALM}/client-scopes", tok)
+    st, scopes, _ = req("GET", f"/admin/realms/{realm}/client-scopes", tok)
     cur = next((x for x in scopes if x["name"] == USER_AUD_SCOPE), None)
     if cur is None:
-        st, d, _ = req("POST", f"/admin/realms/{REALM}/client-scopes", tok, {
+        st, d, _ = req("POST", f"/admin/realms/{realm}/client-scopes", tok, {
             "name": USER_AUD_SCOPE, "protocol": "openid-connect",
             "description": "Audience cho token người dùng: StarRocks (user JWT) + control plane DAPI",
             "attributes": {"include.in.token.scope": "false", "display.on.consent.screen": "false"}})
         if st != 201:
             sys.exit(f"[dapi-kc] tạo client scope {USER_AUD_SCOPE} lỗi HTTP {st}: {d}")
-        st, scopes, _ = req("GET", f"/admin/realms/{REALM}/client-scopes", tok)
+        st, scopes, _ = req("GET", f"/admin/realms/{realm}/client-scopes", tok)
         cur = next(x for x in scopes if x["name"] == USER_AUD_SCOPE)
     have = {m["name"] for m in cur.get("protocolMappers", [])}
     for aud in USER_AUDIENCES:
         if f"audience-{aud}" not in have:
-            req("POST", f"/admin/realms/{REALM}/client-scopes/{cur['id']}/protocol-mappers/models", tok, {
+            req("POST", f"/admin/realms/{realm}/client-scopes/{cur['id']}/protocol-mappers/models", tok, {
                 "name": f"audience-{aud}", "protocol": "openid-connect", "protocolMapper": "oidc-audience-mapper",
                 "config": {"included.custom.audience": aud, "access.token.claim": "true", "id.token.claim": "false",
                            "introspection.token.claim": "true"}})
@@ -163,17 +186,25 @@ def ensure_user_audience_scope(tok):
     return cur["id"]
 
 
-def attach_default_scope(tok, client, scope_id):
-    st, d, _ = req("PUT", f"/admin/realms/{REALM}/clients/{client['id']}/default-client-scopes/{scope_id}", tok)
+def attach_default_scope(tok, realm, client, scope_id):
+    st, d, _ = req("PUT", f"/admin/realms/{realm}/clients/{client['id']}/default-client-scopes/{scope_id}", tok)
     if st not in (200, 204):
         sys.exit(f"[dapi-kc] gán scope cho {client['clientId']} lỗi HTTP {st}: {d}")
 
 
 def main():
-    tok = admin_token()
-    user_scope = ensure_user_audience_scope(tok)
-    portal = upsert_client(tok, {
-        "clientId": PORTAL_ID, "name": "Data API Platform - portal", "enabled": True,
+    tok = ensure_client_realm(admin_token())
+    setup_user_realm(tok, REALM)
+    setup_client_realm(tok, CLIENT_REALM)
+    if CLIENT_REALM != REALM and find_client(tok, REALM, CONTROL_ID):
+        print(f"[dapi-kc] CẢNH BÁO: realm {REALM} vẫn còn {CONTROL_ID} (bản cũ, có manage-clients). Hãy xóa client đó")
+    print("[dapi-kc] xong")
+
+
+def setup_user_realm(tok, realm):
+    user_scope = ensure_user_audience_scope(tok, realm)
+    portal = upsert_client(tok, realm, {
+        "clientId": PORTAL_ID, "name": "Data API - portal", "enabled": True,
         "protocol": "openid-connect", "publicClient": False, "clientAuthenticatorType": "client-secret",
         "secret": PORTAL_SECRET,
         "standardFlowEnabled": True, "implicitFlowEnabled": False, "directAccessGrantsEnabled": False,
@@ -185,11 +216,11 @@ def main():
                        "use.refresh.tokens": "true"},
         "protocolMappers": [GROUPS_MAPPER],
     })
-    attach_default_scope(tok, portal, user_scope)
+    attach_default_scope(tok, realm, portal, user_scope)
     if SSA_SECRET:
         # Đóng vai SSA trong PoC: SSA thật đăng nhập người dùng bằng Authorization Code; ở đây bật password grant
         # để script demo lấy được token người dùng không cần trình duyệt. KHÔNG làm vậy ở production.
-        ssa = upsert_client(tok, {
+        ssa = upsert_client(tok, realm, {
             "clientId": SSA_ID, "name": "SSA (mô phỏng, chỉ PoC)", "enabled": True,
             "protocol": "openid-connect", "publicClient": False, "clientAuthenticatorType": "client-secret",
             "secret": SSA_SECRET, "standardFlowEnabled": False, "implicitFlowEnabled": False,
@@ -197,31 +228,34 @@ def main():
             "attributes": {"access.token.lifespan": "300"},
             "protocolMappers": [GROUPS_MAPPER],
         })
-        attach_default_scope(tok, ssa, user_scope)
-    control = upsert_client(tok, {
-        "clientId": CONTROL_ID, "name": "Data API Platform - control plane", "enabled": True,
+        attach_default_scope(tok, realm, ssa, user_scope)
+
+
+def setup_client_realm(tok, realm):
+    control = upsert_client(tok, realm, {
+        "clientId": CONTROL_ID, "name": "Data API - control plane", "enabled": True,
         "protocol": "openid-connect", "publicClient": False, "clientAuthenticatorType": "client-secret",
         "secret": CONTROL_SECRET,
         "standardFlowEnabled": False, "implicitFlowEnabled": False, "directAccessGrantsEnabled": False,
         "serviceAccountsEnabled": True, "frontchannelLogout": False, "redirectUris": [], "webOrigins": [],
         "attributes": {"access.token.lifespan": "300"},
     })
-    st, scopes, _ = req("GET", f"/admin/realms/{REALM}/client-scopes", tok)
+    st, scopes, _ = req("GET", f"/admin/realms/{realm}/client-scopes", tok)
     scope = next((x for x in scopes if x["name"] == ADMIN_SCOPE), None)
     if scope is None:
-        sys.exit(f"[dapi-kc] realm {REALM} không có client scope {ADMIN_SCOPE} (cần Keycloak 26.x)")
-    st, d, _ = req("PUT", f"/admin/realms/{REALM}/clients/{control['id']}/default-client-scopes/{scope['id']}", tok)
+        sys.exit(f"[dapi-kc] realm {realm} không có client scope {ADMIN_SCOPE} (cần Keycloak 26.x)")
+    st, d, _ = req("PUT", f"/admin/realms/{realm}/clients/{control['id']}/default-client-scopes/{scope['id']}", tok)
     if st not in (200, 204):
         sys.exit(f"[dapi-kc] gán scope {ADMIN_SCOPE} lỗi HTTP {st}: {d}")
-    ensure_audience_scope(tok)
+    ensure_audience_scope(tok, realm)
     # quyền realm-management cho service account của dapi-control
-    st, sa, _ = req("GET", f"/admin/realms/{REALM}/clients/{control['id']}/service-account-user", tok)
+    st, sa, _ = req("GET", f"/admin/realms/{realm}/clients/{control['id']}/service-account-user", tok)
     if st != 200:
         sys.exit(f"[dapi-kc] không đọc được service account: HTTP {st}")
-    rm = find_client(tok, "realm-management")
-    st, roles, _ = req("GET", f"/admin/realms/{REALM}/clients/{rm['id']}/roles", tok)
+    rm = find_client(tok, realm, "realm-management")
+    st, roles, _ = req("GET", f"/admin/realms/{realm}/clients/{rm['id']}/roles", tok)
     want = [r for r in roles if r["name"] in CONTROL_ROLES]
-    path = f"/admin/realms/{REALM}/users/{sa['id']}/role-mappings/clients/{rm['id']}"
+    path = f"/admin/realms/{realm}/users/{sa['id']}/role-mappings/clients/{rm['id']}"
     st, have, _ = req("GET", path, tok)
     extra = [r for r in have if r["name"] not in CONTROL_ROLES]
     if extra:   # quyền thừa (ai đó cấp tay) -> gỡ
@@ -232,8 +266,7 @@ def main():
         st, d, _ = req("POST", path, tok, missing)
         if st not in (200, 204):
             sys.exit(f"[dapi-kc] gán quyền lỗi HTTP {st}: {d}")
-    print(f"[dapi-kc] {CONTROL_ID}: realm-management {CONTROL_ROLES}")
-    print("[dapi-kc] xong")
+    print(f"[dapi-kc] {CONTROL_ID} (realm {realm}): realm-management {CONTROL_ROLES}")
 
 
 if __name__ == "__main__":

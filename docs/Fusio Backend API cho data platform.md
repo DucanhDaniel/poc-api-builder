@@ -1,6 +1,6 @@
 # Fusio Backend API cho data platform, và cơ chế kiểm soát thông lượng
 
-*Phương án: Fusio chạy ngầm phía sau data platform (mục 8 của "So sánh Fusio và Data API Platform (FastAPI).md"). Người dùng chỉ thao tác trên data platform. Data platform gọi Backend API của Fusio để đăng API và cấp quyền. Hệ thống khác gọi API qua `https://netserve`.*
+*Phương án: Fusio chạy ngầm phía sau data platform (mục 8 của "So sánh Fusio và Data API (FastAPI).md"). Người dùng chỉ thao tác trên data platform. Data platform gọi Backend API của Fusio để đăng API và cấp quyền. Hệ thống khác gọi API qua `https://netserve`.*
 *Kiểm trên Fusio 7.2.1 (impl 8.9.3) của PoC ngày 08/12/2026. Danh sách endpoint lấy từ bảng `fusio_operation` của chính instance. Mục nào chưa chạy thử thì có ghi rõ.*
 
 ---

@@ -1,16 +1,20 @@
-# Benchmark (bench/README.md): 50 cột (số, ngày, giờ, chuỗi ngắn, 4 chuỗi 128 ký tự). max_limit chỉ để đo.
+# Benchmark (bench/README.md): 50 cột (số, ngày, giờ, chuỗi ngắn, 4 chuỗi 128 ký tự). Số dòng rất cao chỉ để đo.
 name: bench_wide
 path: /v1/bench/wide
 group: bench
 owner: bench
 summary: Benchmark, bảng rộng 50 cột
 timeout_sec: 300
-default_limit: 1000
-max_limit: 500000
 cache_ttl_sec: 0
-pagination:
-  key: id
-  initial: 0
+params:
+  after:
+    type: int
+    default: 0
+  limit:
+    type: int
+    default: 1000
+    ge: 1
+    le: 500000
 response:
   id: int
   i01: int
@@ -69,5 +73,5 @@ sql: |
          s01, s02, s03, s04, s05, s06, s07, s08, s09, s10, s11, s12, s13, s14, s15,
          l01, l02, l03, l04
   FROM default_catalog.bench.wide
-  WHERE id > :_after
+  WHERE id > :after AND id <= :after + :limit
   ORDER BY id

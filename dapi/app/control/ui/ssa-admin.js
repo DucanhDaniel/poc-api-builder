@@ -23,13 +23,12 @@ function ago(t) {
 }
 const STATUS = {
   active: ["Active", "good"], expired: ["Expired", ""], revoked: ["Revoked", ""],
-  pending: ["Pending", "warn"], approved: ["Approved", "good"], partial: ["Partly approved", "good"], rejected: ["Rejected", "bad"],
+  pending: ["Waiting", "warn"], approved: ["Approved", "good"], partial: ["Partly approved", "good"], rejected: ["Rejected", "bad"],
   cancelled: ["Cancelled", ""], granted: ["Approved", "good"],
 };
 const pill = (st) => { const [t, k] = STATUS[st] || [st, ""]; return h("span", { class: `pill ${k}` }, t); };
 const splitIps = (s) => (s || "").split(/[\s,;]+/).map(x => x.trim()).filter(Boolean);
 const ipsView = (ips) => (ips || []).length ? h("span", { class: "row wrap" }, ips.map(ip => h("code", {}, ip))) : "—";
-const rpmText = (r) => `${fmtN(r.rate_per_min)}/min` + (r.burst ? ` · burst ${r.burst}` : "");
 const apiLink = (name) => h("a", { href: `#/catalog/${name}` }, name);
 
 function toast(msg, kind = "good") {
@@ -83,89 +82,166 @@ function ask(title, fields, okLabel, action, cls = "primary") {
   ok.onclick = async () => {
     ok.disabled = true;
     try { await action(Object.fromEntries(Object.entries(inputs).map(([k, el]) => [k, el.value]))); close(); }
-    catch (e) { err.replaceChildren(h("div", { class: "callout bad" }, "✕ ", errText(e))); }
+    catch (e) { err.replaceChildren(h("div", { class: "callout bad" }, errText(e))); }
     finally { ok.disabled = false; }
   };
   Object.values(inputs).forEach(el => el.addEventListener("keydown", (e) => { if (e.key === "Enter" && el.tagName === "INPUT") ok.click(); }));
-  const first = Object.values(inputs)[0];
-  first?.focus(); first?.select?.();
+  const first = Object.values(inputs)[0] || ok;
+  first.focus(); first.select?.();
+}
+
+// ------------------------------------------------------------------ thanh bước, tab, hộp thoại nhiều bước
+
+// at: bước đang làm (từ 0). Bước trước đó hiện dấu ✓.
+const stepper = (labels, at) => h("ol", { class: "flow" }, labels.map((l, i) =>
+  h("li", { class: i < at ? "done" : i === at ? "on" : "todo", "aria-current": i === at ? "step" : null },
+    h("span", { class: "n" }, i < at ? "✓" : i + 1), l)));
+
+// items: [[khóa, nhãn, () => nội dung]]. Tab đang mở được nhớ theo id, nên tải lại trang vẫn đứng ở tab cũ.
+const tabMem = {};
+function tabView(id, items, first = items[0][0], onpick = null) {
+  const bar = h("div", { class: "tabbar", role: "tablist" }), panel = h("div", { role: "tabpanel" });
+  const show = (key) => {
+    tabMem[id] = key;
+    bar.replaceChildren(...items.map(([k, l]) => h("button", { class: k === key ? "on" : "", role: "tab", "aria-selected": String(k === key),
+      onclick: () => { show(k); onpick?.(k); } }, l)));
+    panel.replaceChildren(h("div", {}, items.find(([k]) => k === key)[2]()));
+  };
+  show(items.some(([k]) => k === tabMem[id]) ? tabMem[id] : first);
+  return h("div", {}, bar, panel);
+}
+
+// steps: [{label, view: () => nội dung, check?: () => ném ApiError nếu chưa đủ}]. Ô nhập tạo một lần ở ngoài view() nên
+// đi tới đi lui không mất dữ liệu.
+function wizard(title, steps, okLabel, submit) {
+  let at = 0;
+  const bar = h("div", {}), err = h("div", {}), body = h("div", {}), foot = h("div", { class: "dlg-f" });
+  const close = dialog(h("div", {}, h("h2", {}, title), bar), h("div", { class: "dlg-b" }, err, body), foot, { wide: true, sticky: true });
+  const show = (i) => {
+    at = i;
+    const last = at === steps.length - 1;
+    const next = h("button", { class: "primary" }, last ? okLabel : "Next");
+    next.onclick = async () => {
+      next.disabled = true; err.replaceChildren();
+      try { steps[at].check?.(); if (last) { await submit(); close(); } else show(at + 1); }
+      catch (e) { err.replaceChildren(h("div", { class: "callout bad", role: "alert" }, errText(e))); }
+      finally { next.disabled = false; }
+    };
+    bar.replaceChildren(stepper(steps.map(s => s.label), at)); err.replaceChildren();
+    body.replaceChildren(h("div", {}, steps[at].view()));
+    foot.replaceChildren(h("button", { onclick: () => close() }, "Cancel"), h("span", { class: "grow" }),
+      ...(at ? [h("button", { onclick: () => show(at - 1) }, "Back")] : []), next);
+    body.querySelector("input:not([type=checkbox]), textarea, select")?.focus();
+  };
+  show(0);
 }
 
 // ================================================================== API Catalog (mọi người dùng)
 
-const catState = { q: "", picked: new Set() };
+const catState = { q: "" };
+const personal = (tags) => (tags || []).includes("PII.Sensitive") ? h("span", { class: "pill warn", title: "Returns personal data such as phone numbers" }, "Personal data") : null;
+const deprecatedPill = (a) => a.stability === "deprecated" ? h("span", { class: "pill warn" }, "Being retired") : null;
+const accessPill = (st) => st === "granted" ? h("span", { class: "pill good" }, "You have access") : st === "pending" ? h("span", { class: "pill warn" }, "Waiting for approval") : null;
 
 async function catalogPage() {
   const d = await api("GET", "/catalog");
-  const q = h("input", { type: "search", placeholder: "Search APIs, columns or tables", "aria-label": "Search the catalog", value: catState.q });
+  const q = h("input", { type: "search", class: "big-search", placeholder: "What data do you need? Try a topic, column or table", "aria-label": "Search the catalog", value: catState.q });
   const list = h("div", { class: "cat-list" });
-  const reqBtn = h("button", { class: "primary" });
-  catState.picked = new Set([...catState.picked].filter(n => d.items.some(a => a.name === n && !a.access)));
-  const drawBtn = () => {
-    const n = catState.picked.size;
-    reqBtn.replaceChildren(icon("key"), n ? `Request access (${n})` : "Request access");
-    reqBtn.disabled = !n;
-  };
-  reqBtn.onclick = () => requestAccess([...catState.picked].map(n => d.items.find(a => a.name === n)));
   const match = (a, s) => !s || [a.name, a.path, a.summary, a.description, ...a.columns, ...a.params, ...a.tables.map(t => t.obj), ...a.tags]
     .some(x => (x || "").toLowerCase().includes(s));
   const draw = () => {
     const s = catState.q.toLowerCase();
     const rows = d.items.filter(a => match(a, s));
-    if (!rows.length) { list.replaceChildren(h("div", { class: "card empty" }, d.items.length ? "No matching APIs" : "No API is in the catalog yet.")); return; }
-    list.replaceChildren(...rows.map(a => {
-      const pick = h("input", { type: "checkbox", "aria-label": `Select ${a.name}`, checked: catState.picked.has(a.name), disabled: !!a.access,
-        title: a.access === "granted" ? "You can already call this API" : a.access === "pending" ? "Waiting for approval" : "Select to request access",
-        onclick: (e) => e.stopPropagation(),
-        onchange: (e) => { e.target.checked ? catState.picked.add(a.name) : catState.picked.delete(a.name); drawBtn(); } });
-      return h("article", { class: "card cat-item", tabindex: "0", onclick: () => { location.hash = `#/catalog/${a.name}`; },
-        onkeydown: (e) => { if (e.key === "Enter") location.hash = `#/catalog/${a.name}`; } },
-        h("div", { class: "cat-pick" }, pick),
-        h("div", { class: "cat-main" },
-          h("div", { class: "row" }, h("b", { class: "cat-name" }, a.summary || a.name), a.access ? pill(a.access) : null,
-            a.stability === "deprecated" ? h("span", { class: "pill warn" }, "Deprecated") : null,
-            a.tags.includes("PII.Sensitive") ? h("span", { class: "pill bad", title: "Returns personal data" }, "PII") : null),
-          h("div", { class: "row tight" }, h("span", { class: "method" }, "GET"), h("code", {}, a.path), h("span", { class: "hint" }, `· ${a.name} · v${a.version}`)),
-          a.description ? h("p", { class: "cat-desc" }, a.description) : null,
-          h("div", { class: "row wrap hint" }, "Reads ", a.tables.length ? a.tables.map(t => h("code", { title: t.description || "No description yet" }, t.obj)) : "—",
-            " · ", `${a.params.length} parameter${a.params.length === 1 ? "" : "s"}, ${a.columns.length} column${a.columns.length === 1 ? "" : "s"}`)));
-    }));
+    if (!rows.length) { list.replaceChildren(h("div", { class: "card empty" }, d.items.length ? "No API matches your search." : "No API is available yet.")); return; }
+    list.replaceChildren(...rows.map(a => h("article", { class: "card cat-item" },
+      h("div", { class: "cat-main" },
+        h("div", { class: "row" }, h("a", { class: "cat-name", href: `#/catalog/${a.name}` }, a.summary || a.name), personal(a.tags), deprecatedPill(a)),
+        a.description ? h("p", { class: "cat-desc" }, a.description) : null),
+      h("div", { class: "cat-side" }, a.access ? accessPill(a.access)
+        : h("button", { "aria-label": `Request access to ${a.summary || a.name}`, onclick: () => requestAccess(a, d.items) }, "Request access")))));
   };
   let timer;
   q.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(() => { catState.q = q.value.trim(); draw(); }, 150); });
-  draw(); drawBtn();
-  return h("div", { class: "page" },
-    h("div", { class: "page-head" },
-      h("div", {}, h("h1", {}, "API Catalog"), h("p", { class: "hint" },
-        "Data APIs you can ask to use. Each shows its request, response and the tables it reads. Select the APIs you need and request access; an admin reviews the request.")),
-      h("div", { class: "row" }, q,
-        h("button", { onclick: () => downloadOpenapi("", "dapi-catalog-openapi.json") }, icon("download"), "OpenAPI"),
-        h("button", { onclick: () => requestNewApi() }, icon("plus"), "Request a new API"), reqBtn)),
-    list);
+  draw();
+  return h("div", { class: "page mid" },
+    h("div", { class: "page-head" }, h("div", {}, h("h1", {}, "API Catalog"), h("p", { class: "lead" }, "Find data your programs can call, then request access."))),
+    d.items.some(a => a.access) ? null : h("div", { class: "card pad" }, stepper(["Request access", "An admin approves", "Call the API from your program"], 0)),
+    q, list,
+    h("p", { class: "after-list" }, "Can't find the data you need? ", h("button", { class: "link", onclick: () => requestNewApi() }, "Request a new API")));
 }
 
-const typeText = (p) => p.format ? `${p.type} (${p.format})` : p.type;
+// ------------------------------------------------------------------ Request / Response (29/12/2026)
+// Bố cục của trang tài liệu API quen thuộc (GitHub, Mintlify, Stripe): GET + URL ở đầu, tham số và trường trả về bên trái,
+// ví dụ request và response đi cặp bên phải. `x` là phần mô tả do catalog.describe ở server sinh ra.
+
+const refType = (p) => ({ date: "date", datetime: "datetime", int: "integer", float: "number", decimal: "decimal string", str: "string", bool: "boolean" }[p.dapi_type] || p.type);
 function constraintText(p) {
   const c = [];
-  if (p.minimum != null) c.push(`≥ ${p.minimum}`);
-  if (p.maximum != null) c.push(`≤ ${p.maximum}`);
-  if (p.max_length != null) c.push(`max ${p.max_length} chars`);
+  if (p.dapi_type === "date") c.push("YYYY-MM-DD");
+  if (p.dapi_type === "datetime") c.push("YYYY-MM-DDThh:mm:ss");
+  if (p.minimum != null) c.push(`at least ${p.minimum}`);
+  if (p.maximum != null) c.push(`at most ${p.maximum}`);
+  if (p.max_length != null) c.push(`up to ${p.max_length} characters`);
   if (p.default != null) c.push(`default ${p.default}`);
-  if (p.note) c.push(p.note);
-  return c.join(" · ");
+  return c.join(", ");
 }
-const exampleText = (v) => v === null || v === undefined ? "" : typeof v === "object" ? JSON.stringify(v) : String(v);
+
+const refField = (name, type, { required, optional, text, note } = {}) => h("div", { class: "ref-field" },
+  h("div", { class: "ref-name" }, h("code", {}, name), h("span", { class: "ref-type" }, type),
+    required ? h("span", { class: "ref-req" }, "required") : optional ? h("span", { class: "ref-type" }, "optional") : null),
+  text ? h("p", {}, text) : null, note ? h("p", { class: "hint" }, note) : null);
+
+// Khung mã có tab. tabs: [[nhãn, nội dung, loại nhãn]]
+function codePanel(title, tabs) {
+  let text = tabs[0][1];
+  const pre = h("pre", {}), bar = h("div", { class: "cp-tabs", role: "tablist", "aria-label": title });
+  const show = (i) => {
+    text = tabs[i][1]; pre.textContent = text; pre.scrollTop = 0;
+    bar.replaceChildren(...tabs.map(([l, , kind], j) => h("button", { class: `${j === i ? "on" : ""} ${kind || ""}`, role: "tab", "aria-selected": String(j === i), onclick: () => show(j) }, l)));
+  };
+  show(0);
+  return h("section", { class: "code-panel" }, h("div", { class: "cp-head" }, h("h3", {}, title), bar,
+    h("button", { class: "icon-btn", title: "Copy", "aria-label": `Copy ${title.toLowerCase()}`, onclick: async () => { await navigator.clipboard.writeText(text); toast("Copied to clipboard"); } }, icon("copy"))), pre);
+}
+const requestPanel = (x) => codePanel("Request", x.delivery === "async" && x.export ? [["cURL", x.export.curl]] : [["cURL", x.example.curl], ["Python", x.example.python]]);
+const responsePanel = (x) => x.delivery === "async" ? null
+  : codePanel("Response", [["200", JSON.stringify(x.example.response, null, 2), "ok"], ...x.errors.map(er => [String(er.status), JSON.stringify(er.body, null, 2), "err"])]);
+
+const endpointBar = (url, ...extra) => h("div", { class: "endpoint" }, h("span", { class: "verb" }, "GET"), h("code", {}, url), copyBtn(url), ...extra);
+
+// more: nội dung thêm dưới cột trái
+function apiReference(x, ...more) {
+  const params = [...x.params].sort((a, b) => !!b.required - !!a.required || a.name.localeCompare(b.name));   // bắt buộc trước
+  const limits = x.limits, age = limits.cache_ttl_sec, files = x.delivery === "async";
+  return h("div", { class: "ref" },
+    h("div", { class: "ref-main" },
+      h("section", { class: "card pad" }, h("h2", {}, "Request"),
+        h("h3", {}, "Header"),
+        refField("Authorization", "string", { required: true, text: ["Send ", h("code", {}, "Bearer <token>"), ". A token works for 5 minutes."] }),
+        h("details", { class: "fold" }, h("summary", {}, "How to get a token"),
+          h("p", {}, "Use the client ID and secret from ", h("a", { href: "#/my-apis/connect" }, "My API Access"), "."), codeBlock(x.example.token)),
+        h("h3", {}, "Query parameters"),
+        params.length ? params.map(p => refField(p.name, refType(p), { required: p.required, optional: !p.required, text: p.description, note: [constraintText(p), p.note].filter(Boolean).join(". ") }))
+          : h("p", { class: "hint" }, "None."),
+        limits.max_date_range_days ? h("p", { class: "hint" }, `One call covers at most ${limits.max_date_range_days} days.`) : null),
+      h("section", { class: "card pad" }, h("div", { class: "card-head" }, h("h2", {}, "Response"), h("span", { class: "ref-type" }, files ? "Parquet or CSV files" : "200 · application/json")),
+        files ? null : refField("items", "array of objects", { text: "One object per row." }),
+        h("div", { class: files ? "" : "ref-nest" }, x.response.columns.map(c => refField(c.name, refType(c), { text: c.description }))),
+        h("p", { class: "hint" }, [!files && limits.max_response_mb ? `Up to ${limits.max_response_mb} MB per call.` : null,
+          age ? `Results can be up to ${age >= 120 ? `${Math.round(age / 60)} minutes` : `${age} seconds`} old.` : null].filter(Boolean).join(" ")),
+        x.errors.length ? h("details", { class: "fold" }, h("summary", {}, `Errors (${x.errors.length})`), grid([
+          { label: "Status", render: r => r.status }, { label: "Code", render: r => h("code", {}, r.code) }, { label: "What it means", render: r => r.meaning }], x.errors, "")) : null,
+        x.export ? (files ? exportHelp(x.export) : h("details", { class: "fold" }, h("summary", {}, "Result too large? Get it as files"), codeBlock(x.export.curl), exportHelp(x.export))) : null),
+      ...more),
+    h("aside", { class: "ref-side" }, requestPanel(x), responsePanel(x)));
+}
 
 function tableCard(t, open = false) {
   return h("details", { class: "tbl-doc", open },
-    h("summary", {}, h("code", {}, t.obj), h("span", { class: "hint" }, (t.kind || "").toLowerCase()),
-      t.tags?.map(g => h("span", { class: "pill" }, g)), !t.documented ? h("span", { class: "pill warn" }, "No description yet") : null),
-    t.description ? h("p", {}, t.description) : null,
-    t.owner || t.tier ? h("p", { class: "hint" }, [t.owner ? `Owner ${t.owner}` : null, t.tier ? `Tier ${t.tier}` : null].filter(Boolean).join(" · ")) : null,
+    h("summary", {}, h("code", {}, t.obj), t.description ? h("span", { class: "hint" }, t.description) : null),
     t.columns?.length ? grid([
-      { label: "Column", render: c => h("code", {}, c.name) }, { label: "Type", render: c => h("span", { class: "mono hint" }, c.type || "—") },
-      { label: "Description", render: c => c.description || h("span", { class: "hint" }, "—") },
-      { label: "Example", render: c => c.example != null ? h("code", {}, exampleText(c.example)) : "—" }], t.columns, "") : null);
+      { label: "Column", render: c => h("code", {}, c.name) }, { label: "Meaning", render: c => c.description || h("span", { class: "hint" }, "No description") },
+      { label: "Type", render: c => h("span", { class: "hint" }, c.type || "—") }], t.columns, "") : h("p", { class: "hint" }, "No description yet."));
 }
 
 // `x` trong câu giải thích -> <code>x</code>
@@ -173,302 +249,246 @@ function ticks(s) {
   return String(s).split("`").map((part, i) => i % 2 ? h("code", {}, part) : part);
 }
 
-// "How it works": sinh từ SQL ở server, không chứa SQL hay giá trị cố định
+// Cách tính: sinh từ SQL ở server, không chứa SQL hay giá trị cố định
 function howItWorks(w) {
   if (!w) return null;
   const items = [];
-  if (w.filters.length) items.push(h("li", {}, "Returns rows where:", h("ul", {}, w.filters.map(f => h("li", {}, ticks(f))))));
-  else items.push(h("li", {}, "No filter from your parameters."));
-  if (w.fixed_conditions) items.push(h("li", {}, `Plus ${w.fixed_conditions} fixed condition${w.fixed_conditions > 1 ? "s" : ""} set by the API owner (not shown).`));
+  if (w.filters.length) items.push(h("li", {}, "Filters: ", h("ul", {}, w.filters.map(f => h("li", {}, ticks(f))))));
+  if (w.fixed_conditions) items.push(h("li", {}, `${w.fixed_conditions} more filter${w.fixed_conditions > 1 ? "s are" : " is"} built in and cannot be changed.`));
   if (w.grain.length) items.push(h("li", {}, "One row per ", ticks(w.grain.map(g => "`" + g + "`").join(", ")), "."));
-  else if (w.distinct) items.push(h("li", {}, "Duplicate rows are removed."));
-  else items.push(h("li", {}, "One row per source record (no grouping)."));
-  if (w.computed.length) items.push(h("li", {}, "Computed columns:",
-    h("ul", {}, w.computed.map(c => h("li", {}, h("code", {}, c.column), " = ", h("code", {}, c.formula))))));
+  if (w.computed.length) items.push(h("li", {}, "Calculated: ", h("ul", {}, w.computed.map(c => h("li", {}, h("code", {}, c.column), " = ", h("code", {}, c.formula))))));
   if (w.order.length) items.push(h("li", {}, "Sorted by ", ticks(w.order.map(o => o.replace(/^(\S+)/, "`$1`")).join(", ")), "."));
-  if (w.other_params.length) items.push(h("li", {}, "Also uses ", ticks(w.other_params.map(p => "`" + p + "`").join(", ")), "."));
-  w.notes.forEach(n => items.push(h("li", {}, ticks(n) , ".")));
-  return h("section", { class: "card pad" }, h("h2", {}, "How it works"),
-    h("ul", { class: "rules" }, items),
-    h("p", { class: "hint" }, "Generated from the API's SQL. Fixed values are hidden (shown as ?)."));
+  return items.length ? h("details", { class: "card pad fold" }, h("summary", {}, "How the data is calculated"), h("ul", { class: "rules" }, items)) : null;
 }
 
 async function catalogApiPage(name) {
   const a = await api("GET", `/catalog/${name}`);
-  const params = a.params.filter(p => p.name !== "limit" && p.name !== "cursor"), paging = a.params.filter(p => p.name === "limit" || p.name === "cursor");
-  const accessBox = a.my_grant
-    ? h("div", { class: "callout good" }, "✓ You can call this API from ", (a.my_grant.ip_allow || []).join(", "), ` at up to ${fmtN(a.my_grant.rate_per_min)} requests/min. `,
-        h("a", { href: "#/my-apis" }, "Get your client ID and secret"))
-    : a.pending_request ? h("div", { class: "callout info" }, `Your request #${a.pending_request} is waiting for an admin. `, h("a", { href: "#/my-apis" }, "View my requests"))
-    : null;
-  const paramCols = [
-    { label: "Name", render: p => h("span", {}, h("code", {}, p.name), p.required ? h("span", { class: "req", title: "Required" }, " *") : null) },
-    { label: "Type", render: p => h("span", { class: "mono hint" }, typeText(p)) },
-    { label: "Description", render: p => h("span", {}, p.description || "—", constraintText(p) ? h("div", { class: "hint" }, constraintText(p)) : null) },
-    { label: "Example", render: p => p.example != null ? h("code", {}, exampleText(p.example)) : "—" },
-  ];
-  const opJson = a.openapi ? JSON.stringify({ paths: { [a.openapi.path]: a.openapi.operation } }, null, 2) : null;
-  return h("div", { class: "page" },
+  const g = a.my_grant;
+  // ---- bước tiếp theo của người dùng với API này
+  const next = h("section", { class: "card pad next" }, stepper(["Request access", "An admin approves", "Call the API"], g ? 2 : a.pending_request ? 1 : 0),
+    h("div", { class: "row" }, g
+      ? [a.export ? h("button", { onclick: () => newExport(a.name) }, icon("download"), "Download as files") : null,
+         h("a", { class: "act primary", href: "#/my-apis/connect", onclick: () => { connectApi = name; } }, "Connect your program")]
+      : a.pending_request ? h("a", { class: "act", href: "#/my-apis/requests" }, `View request #${a.pending_request}`)
+        : h("button", { class: "primary", onclick: () => requestAccess(a) }, "Request access")));
+
+  return h("div", { class: "page wide" },
     h("a", { class: "back-link", href: "#/catalog" }, icon("chevron-left"), "API Catalog"),
-    h("div", { class: "page-head" },
-      h("div", {}, h("h1", {}, a.summary || a.name),
-        h("div", { class: "row" }, h("span", { class: "method" }, a.method), h("code", {}, `${a.base_url}${a.path}`), h("span", { class: "hint" }, `${a.name} · v${a.version} · published ${fmtT(a.published_at)}`),
-          a.stability === "deprecated" ? h("span", { class: "pill warn" }, a.sunset ? `Deprecated · sunset ${a.sunset}` : "Deprecated") : null,
-          a.my_grant ? pill("granted") : a.pending_request ? pill("pending") : null)),
-      h("div", { class: "row" },
-        h("button", { onclick: () => downloadOpenapi(`apis=${encodeURIComponent(name)}`, `${name}-openapi.json`) }, icon("download"), "OpenAPI"),
-        a.my_grant && a.export ? h("button", { onclick: () => newExport(a.name) }, icon("download"), "Export results") : null,
-        !a.my_grant && !a.pending_request ? h("button", { class: "primary", onclick: () => requestAccess([a]) }, icon("key"), "Request access") : null)),
-    accessBox,
-    a.description ? h("section", { class: "card pad" }, h("h2", {}, "Description"), h("p", { class: "prose" }, a.description),
-      a.tags.length ? h("div", { class: "row wrap" }, a.tags.map(t => h("span", { class: "pill" }, t))) : null) : null,
-    howItWorks(a.how_it_works),
-    h("div", { class: "cols" },
-      h("div", {},
-        h("section", { class: "card pad" }, h("h2", {}, "Request"),
-          h("p", { class: "hint" }, "Query parameters. ", h("span", { class: "req" }, "*"), " required."),
-          grid(paramCols, params, "No parameters"),
-          h("h3", {}, "Paging"), grid(paramCols, paging, ""),
-          a.export ? [h("h3", {}, "Large results"), h("p", { class: "hint" }, "Need the whole result? Add disposition=export: it is written to files (Parquet or CSV) that you download, instead of pages of JSON."), grid(paramCols, a.export.params, "")] : null,
-          a.rules.length ? [h("h3", {}, "Rules"), h("ul", { class: "rules" }, a.rules.map(r => h("li", {}, r)))] : null),
-        h("section", { class: "card pad" }, h("h2", {}, "Response"),
-          h("p", { class: "hint" }, "JSON object: ", h("code", {}, "items"), " (rows), ", h("code", {}, "has_more"), ", ", h("code", {}, "next_cursor"), ". Each row has these fields:"),
-          grid([
-            { label: "Field", render: c => h("code", {}, c.name) }, { label: "Type", render: c => h("span", { class: "mono hint" }, typeText(c)) },
-            { label: "Description", render: c => c.description || h("span", { class: "hint" }, "—") }], a.response.columns, "—"))),
-      h("div", {},
-        h("section", { class: "card pad" }, h("h2", {}, "Example"),
-          h("h3", {}, "1. Get an access token"), codeBlock(a.example.token),
-          h("p", { class: "hint" }, "Use your client ID and secret from ", h("a", { href: "#/my-apis" }, "My API Access"), `. Tokens last a few minutes; request a new one when it expires. CA certificate: `,
-            h("a", { href: a.ca_url, target: "_blank", rel: "noopener" }, "ca.crt"), "."),
-          h("h3", {}, "2. Call the API"), codeBlock(a.example.curl),
-          h("h3", {}, "Response (illustrative values)"), h("pre", { class: "sql" }, JSON.stringify(a.example.response, null, 2)),
-          a.export ? [h("h3", {}, "3. Large results: export to files"), codeBlock(a.export.curl),
-            h("p", { class: "hint" }, `The answer is a job. 200 with the files if it finished within wait_timeout, otherwise 202: poll status_url, then download each file. Files are kept ${a.export.ttl_hours} h; at most ${a.export.max_active} exports of yours run at a time.`),
-            codeBlock(a.export.poll), codeBlock(a.export.download),
-            a.export.cancel ? [h("p", { class: "hint" }, "Changed your mind? Cancel a queued or running export: it stops at once and leaves no files."), codeBlock(a.export.cancel)] : null] : null),
-        h("section", { class: "card pad" }, h("h2", {}, "Limits"),
-          h("dl", { class: "kv" },
-            h("dt", {}, "Rows per call"), h("dd", {}, `${fmtN(a.limits.default_limit)} by default, at most ${fmtN(a.limits.max_limit)}`),
-            h("dt", {}, "Timeout"), h("dd", {}, `${a.limits.timeout_sec} s`),
-            a.limits.max_date_range_days ? [h("dt", {}, "Date range"), h("dd", {}, `At most ${a.limits.max_date_range_days} days per call`)] : null,
-            a.limits.cache_ttl_sec ? [h("dt", {}, "Cache"), h("dd", {}, `${a.limits.cache_ttl_sec} s`)] : null,
-            h("dt", {}, "Request rate"), h("dd", {}, a.my_grant ? `${fmtN(a.my_grant.rate_per_min)} per minute (yours)` : "Set per user when the request is approved")),
-          h("p", { class: "hint" }, "Every call runs with your own data access: the admin grants you SELECT on the tables below when approving the request.")),
-        opJson ? h("section", { class: "card pad" }, h("h2", {}, "OpenAPI"), h("details", {}, h("summary", {}, "Operation"), h("pre", { class: "sql" }, opJson))) : null)),
-    h("section", { class: "card pad" }, h("h2", {}, `Tables read (${a.tables.length})`),
-      h("p", { class: "hint" }, "Description and structure only. Approval grants you read access to these tables."),
-      a.tables.length ? a.tables.map((t, i) => tableCard(t, i === 0)) : h("p", { class: "hint" }, "—")));
+    h("div", { class: "page-head" }, h("div", {}, h("div", { class: "row" }, h("h1", {}, a.summary || a.name), personal(a.tags)),
+      a.description ? h("p", { class: "lead" }, a.description) : null)),
+    a.stability === "deprecated" ? h("div", { class: "callout warn" }, a.sunset ? `This API stops working on ${a.sunset}. Move to another API before then.` : "This API is being retired. Avoid using it in new programs.") : null,
+    next,
+    endpointBar(a.base_url + a.path, h("span", { class: "grow" }), h("a", { class: "act", href: a.ca_url, target: "_blank", rel: "noopener" }, icon("download"), "ca.crt"),
+      h("button", { onclick: () => downloadOpenapi(`apis=${encodeURIComponent(name)}`, `${name}-openapi.json`) }, icon("download"), "OpenAPI")),
+    apiReference(a, howItWorks(a.how_it_works),
+      a.tables.length ? h("details", { class: "card pad fold" }, h("summary", {}, `Source tables (${a.tables.length})`),
+        h("p", { class: "hint" }, "When your request is approved, you can also read these tables directly."), a.tables.map(t => tableCard(t))) : null));
 }
+function numberedFrom(n, title, ...body) {
+  return h("div", { class: "num-step" }, h("span", { class: "n" }, n), h("div", {}, h("h3", {}, title), ...body));
+}
+const exportHelp = (x) => [h("p", {}, "The answer contains a job ID. Check the job until it is SUCCEEDED, then download each file:"), codeBlock(x.poll), codeBlock(x.download),
+  h("p", { class: "hint" }, `Files are kept for ${x.ttl_hours} hours. You can run ${x.max_active} exports at a time.`)];
 
-// ---- phiếu yêu cầu: dùng API có sẵn
-function requestAccess(apis) {
-  apis = apis.filter(Boolean);
-  if (!apis.length) return;
-  const err = h("div", {});
-  const lines = apis.map(a => ({ a, ips: h("textarea", { rows: 2, placeholder: "10.1.2.3, 10.1.4.0/24", "aria-label": `Caller IPs for ${a.name}` }),
-    rpm: h("input", { type: "number", min: 1, max: 6000, value: 60, "aria-label": `Requests per minute for ${a.name}` }) }));
-  const reason = h("textarea", { rows: 3, placeholder: "What the data is for, which system or job will call, how often" });
-  const sameIps = lines.length > 1 ? h("button", { class: "link", onclick: () => lines.slice(1).forEach(l => l.ips.value = lines[0].ips.value) }, "Use the first IPs for all") : null;
-  const body = h("div", { class: "dlg-b" }, err,
-    h("p", { class: "hint" }, "For each API, list the IPs or CIDR ranges that will call it and the request rate you need. An admin reviews the request and may adjust both."),
-    h("div", { class: "req-lines" }, lines.map(l => h("div", { class: "req-line" },
-      h("div", {}, h("b", {}, l.a.summary || l.a.name), h("div", { class: "hint mono" }, `GET ${l.a.path}`)),
-      h("label", { class: "field" }, h("span", {}, "Caller IPs / CIDRs *"), l.ips),
-      h("label", { class: "field" }, h("span", {}, "Requests per minute *"), l.rpm)))),
-    sameIps,
-    h("label", { class: "field mt" }, h("span", {}, "Reason *"), reason));
-  const ok = h("button", { class: "primary" }, "Send request");
-  const close = dialog(apis.length > 1 ? `Request access to ${apis.length} APIs` : `Request access to ${apis[0].name}`, body,
-    h("div", { class: "dlg-f" }, h("span", { class: "grow" }, "Goes to the Data API admins"), h("button", { onclick: () => close() }, "Cancel"), ok), { wide: true });
-  ok.onclick = async () => {
-    ok.disabled = true;
-    try {
-      const items = lines.map(l => {
-        const ip_allow = splitIps(l.ips.value), rate_per_min = Number(l.rpm.value);
-        if (!ip_allow.length) throw new ApiError(400, `List the caller IPs for ${l.a.name}`);
-        if (!(rate_per_min >= 1)) throw new ApiError(400, `Set requests per minute for ${l.a.name}`);
-        return { api_name: l.a.name, ip_allow, rate_per_min };
-      });
-      if (reason.value.trim().length < 10) throw new ApiError(400, "Give a reason (at least 10 characters)");
-      const r = await api("POST", "/requests", { reason: reason.value.trim(), items });
-      close(); catState.picked.clear();
-      toast(`Request #${r.id} sent to the admins`);
-      location.hash = "#/my-apis";
-    } catch (e) { err.replaceChildren(h("div", { class: "callout bad" }, "✕ ", errText(e))); }
-    finally { ok.disabled = false; }
+// ================================================================== phiếu yêu cầu
+
+// Ô nhập "gọi từ đâu, bao nhiêu lần": dùng cho cả hai loại phiếu
+function callerFields(label = "") {
+  const ips = h("textarea", { rows: 2, placeholder: "10.1.2.3 or 10.1.4.0/24", "aria-label": `Server IP addresses ${label}`.trim() });
+  const rpm = h("input", { type: "number", min: 1, max: 6000, value: 60, "aria-label": `Calls per minute ${label}`.trim() });
+  return {
+    ips, rpm,
+    view: () => h("div", {},
+      h("label", { class: "field" }, h("span", {}, "Server IP addresses"), ips,
+        h("span", { class: "hint" }, "The servers that will run your program. Separate several with commas. Calls from anywhere else are refused.")),
+      h("label", { class: "field short" }, h("span", {}, "Calls per minute, at peak"), rpm, h("span", { class: "hint" }, "60 means about one call per second."))),
+    read: (who = "") => {
+      const ip_allow = splitIps(ips.value), rate_per_min = Number(rpm.value), of = who ? ` for ${who}` : "";
+      if (!ip_allow.length) throw new ApiError(400, `Enter at least one server IP address${of}.`);
+      const bad = ip_allow.find(x => !/^([0-9]{1,3}(\.[0-9]{1,3}){3}|[0-9a-f:]*:[0-9a-f:.]*)(\/\d{1,3})?$/i.test(x));
+      if (bad) throw new ApiError(400, `"${bad}" is not an IP address. Use a form like 10.1.2.3 or 10.1.4.0/24.`);
+      if (ip_allow.some(x => /\/0$/.test(x))) throw new ApiError(400, "You cannot allow every address. List only the servers that will call.");
+      if (!(rate_per_min >= 1 && rate_per_min <= 6000)) throw new ApiError(400, `Calls per minute${of} must be between 1 and 6000.`);
+      return { ip_allow, rate_per_min };
+    },
   };
-  lines[0].ips.focus();
+}
+const reasonField = () => h("textarea", { rows: 4, placeholder: "Example: nightly revenue report of the sales team, runs once a day", "aria-label": "Purpose" });
+function readReason(el) {
+  const v = el.value.trim();
+  if (v.length < 10) throw new ApiError(400, "Describe the purpose in at least 10 characters.");
+  return v;
+}
+const callerSummary = (c) => `${c.ip_allow.join(", ")} · ${fmtN(c.rate_per_min)} calls per minute`;
+const requestSent = (id) => { toast(`Request #${id} sent. An admin will review it.`); tabMem.my = "requests"; if (location.hash === "#/my-apis/requests") route(); else location.hash = "#/my-apis/requests"; };
+
+// ---- dùng API có sẵn. all: cả danh mục, để xin thêm API khác trong cùng phiếu.
+function requestAccess(first, all = []) {
+  const title = (a) => a.summary || a.name;
+  const line = (a) => ({ a, f: callerFields(`for ${title(a)}`) });
+  const others = all.filter(a => a.name !== first.name && !a.access);
+  const common = callerFields(), reason = reasonField();
+  let each = [line(first)], separate = false;
+  const items = () => each.map(({ a, f }) => ({ api_name: a.name, ...(separate && each.length > 1 ? f.read(title(a)) : common.read()) }));
+  const callerStep = () => {
+    const box = h("div", {});
+    const draw = () => {
+      const split = separate && each.length > 1;
+      box.replaceChildren(h("div", {}, split ? each.map(({ a, f }) => h("div", { class: "sub" }, h("h3", {}, title(a)), f.view())) : common.view(),
+        each.length > 1 ? h("label", { class: "row" }, h("input", { type: "checkbox", checked: separate, onchange: (e) => {
+          separate = e.target.checked;
+          if (separate) each.forEach(({ f }) => { if (!f.ips.value) { f.ips.value = common.ips.value; f.rpm.value = common.rpm.value; } });
+          draw(); } }), "Use different settings for each API") : null));
+    };
+    draw();
+    return [h("p", { class: "lead" }, "Where will your program run?"), box,
+      others.length ? h("details", { class: "fold", open: each.length > 1 }, h("summary", {}, "Request more APIs at the same time"),
+        h("div", { class: "pick-list" }, others.map(o => h("label", { class: "row pick" }, h("input", { type: "checkbox", checked: each.some(({ a }) => a.name === o.name), onchange: (e) => {
+          each = e.target.checked ? [...each, line(o)] : each.filter(({ a }) => a.name !== o.name); draw(); } }), title(o))))) : null];
+  };
+  wizard(`Request access: ${title(first)}`, [
+    { label: "Your program", view: callerStep, check: items },
+    { label: "Purpose", view: () => h("label", { class: "field" }, h("p", { class: "lead" }, "What will you use the data for?"), reason, h("span", { class: "hint" }, "The admin decides based on this.")), check: () => readReason(reason) },
+    { label: "Check and send", view: () => h("dl", { class: "kv" },
+        items().map((i, k) => [h("dt", {}, k ? "" : `API${each.length > 1 ? "s" : ""}`), h("dd", { class: "stack" }, h("b", {}, title(each[k].a)), h("span", { class: "hint" }, callerSummary(i)))]),
+        h("dt", {}, "Purpose"), h("dd", {}, reason.value.trim())) },
+  ], "Send request", async () => {
+    const r = await api("POST", "/requests", { reason: readReason(reason), items: items() });
+    requestSent(r.id);
+  });
 }
 
-// ---- phiếu yêu cầu: API mới
+// ---- xin API mới
 async function requestNewApi() {
   let tables = [];
-  try { tables = (await api("GET", "/catalog/tables")).items; } catch { /* vẫn gõ tay được */ }
-  const err = h("div", {});
-  const title = h("input", { placeholder: "e.g. Daily data usage by subscriber" });
-  const desc = h("textarea", { rows: 4, placeholder: "Which data, filtered by what, which fields you need back" });
-  const picked = new Set();
-  const tq = h("input", { type: "search", placeholder: "Filter tables", "aria-label": "Filter tables" });
-  const tlist = h("div", { class: "pick-list" });
+  try { tables = (await api("GET", "/catalog/tables")).items; } catch { /* không có danh sách bảng: vẫn gửi được */ }
+  const title = h("input", { placeholder: "Example: daily data usage by subscriber" });
+  const desc = h("textarea", { rows: 4, placeholder: "Example: total data used per subscriber per day, filtered by province and date range" });
+  const caller = callerFields(), reason = reasonField(), picked = new Set();
+  const tq = h("input", { type: "search", placeholder: "Search tables", "aria-label": "Search tables" }), tlist = h("div", { class: "pick-list" });
   const drawTables = () => {
     const s = tq.value.trim().toLowerCase();
-    tlist.replaceChildren(...tables.filter(t => !s || t.obj.includes(s) || (t.description || "").toLowerCase().includes(s)).map(t =>
-      h("label", { class: "row pick" }, h("input", { type: "checkbox", checked: picked.has(t.obj), onchange: (e) => e.target.checked ? picked.add(t.obj) : picked.delete(t.obj) }),
-        h("span", {}, h("code", {}, t.obj), h("div", { class: "hint" }, t.description || "No description yet")))));
-    if (!tlist.children.length) tlist.append(h("p", { class: "hint" }, "No tables"));
+    const rows = tables.filter(t => !s || t.obj.includes(s) || (t.description || "").toLowerCase().includes(s));
+    tlist.replaceChildren(...(rows.length ? rows.map(t => h("label", { class: "row pick" }, h("input", { type: "checkbox", checked: picked.has(t.obj), onchange: (e) => e.target.checked ? picked.add(t.obj) : picked.delete(t.obj) }),
+      h("span", {}, h("code", {}, t.obj), h("div", { class: "hint" }, t.description || "No description")))) : [h("p", { class: "hint" }, "No tables found")]));
   };
-  tq.addEventListener("input", drawTables);
-  drawTables();
-  const ips = h("textarea", { rows: 2, placeholder: "10.1.2.3, 10.1.4.0/24" });
-  const rpm = h("input", { type: "number", min: 1, max: 6000, value: 60 });
-  const reason = h("textarea", { rows: 3, placeholder: "What the data is for, which system or job will call, how often" });
-  const body = h("div", { class: "dlg-b" }, err,
-    h("p", { class: "hint" }, "Describe the API you need. An admin builds it from the SQL Editor and approves your request against it."),
-    h("label", { class: "field" }, h("span", {}, "Title *"), title),
-    h("label", { class: "field" }, h("span", {}, "What you need *"), desc),
-    h("div", { class: "field" }, h("span", {}, "Tables it should read (if known)"), tq, tlist),
-    h("div", { class: "grid" },
-      h("label", { class: "field" }, h("span", {}, "Caller IPs / CIDRs *"), ips),
-      h("label", { class: "field" }, h("span", {}, "Requests per minute *"), rpm)),
-    h("label", { class: "field mt" }, h("span", {}, "Reason *"), reason));
-  const ok = h("button", { class: "primary" }, "Send request");
-  const close = dialog("Request a new API", body, h("div", { class: "dlg-f" }, h("button", { onclick: () => close() }, "Cancel"), ok), { wide: true });
-  ok.onclick = async () => {
-    ok.disabled = true;
-    try {
-      const ip_allow = splitIps(ips.value);
-      if (!ip_allow.length) throw new ApiError(400, "List the caller IPs");
-      const r = await api("POST", "/requests", { reason: reason.value.trim(), new_api: {
-        title: title.value.trim(), description: desc.value.trim(), tables: [...picked], ip_allow, rate_per_min: Number(rpm.value) } });
-      close(); toast(`Request #${r.id} sent to the admins`); location.hash = "#/my-apis";
-    } catch (e) { err.replaceChildren(h("div", { class: "callout bad" }, "✕ ", errText(e))); }
-    finally { ok.disabled = false; }
-  };
-  title.focus();
+  tq.addEventListener("input", drawTables); drawTables();
+  wizard("Request a new API", [
+    { label: "Data you need", view: () => [
+        h("label", { class: "field" }, h("span", {}, "Title"), title),
+        h("label", { class: "field" }, h("span", {}, "Which data, filtered by what, with which columns?"), desc),
+        tables.length ? h("details", { class: "fold", open: picked.size > 0 }, h("summary", {}, "I know which tables it should read (optional)"), tq, tlist) : null],
+      check: () => {
+        if (title.value.trim().length < 3) throw new ApiError(400, "Enter a title.");
+        if (desc.value.trim().length < 10) throw new ApiError(400, "Describe the data you need in at least 10 characters.");
+      } },
+    { label: "Your program", view: () => [h("p", { class: "lead" }, "Where will your program run?"), caller.view()], check: () => caller.read() },
+    { label: "Purpose", view: () => h("label", { class: "field" }, h("p", { class: "lead" }, "What will you use the data for?"), reason), check: () => readReason(reason) },
+    { label: "Check and send", view: () => h("dl", { class: "kv" }, h("dt", {}, "New API"), h("dd", { class: "stack" }, h("b", {}, title.value.trim()), h("span", {}, desc.value.trim())),
+        picked.size ? [h("dt", {}, "Tables"), h("dd", {}, [...picked].map(t => h("code", {}, t)))] : null,
+        h("dt", {}, "Your program"), h("dd", {}, callerSummary(caller.read())), h("dt", {}, "Purpose"), h("dd", {}, reason.value.trim())) },
+  ], "Send request", async () => {
+    const r = await api("POST", "/requests", { reason: readReason(reason), new_api: { title: title.value.trim(), description: desc.value.trim(), tables: [...picked], ...caller.read() } });
+    requestSent(r.id);
+  });
 }
 
 // ================================================================== My API Access (mọi người dùng)
 
-const requestTitle = (r) => r.kind === "new_api" ? `New API: ${r.new_api?.title || "—"}` : r.items.map(i => i.api_name).join(", ");
-function requestItemsView(r) {
-  return h("div", { class: "req-items" }, r.items.map(i => h("div", { class: "row tight" },
-    i.api_name ? apiLink(i.api_name) : h("span", { class: "hint" }, "new API"),
-    h("span", { class: "hint" }, `${fmtN(i.rate_per_min)}/min · ${(i.ip_allow || []).join(", ")}`),
-    r.status !== "pending" && r.status !== "cancelled" ? pill(i.status) : null,
-    i.note ? h("span", { class: "hint" }, `— ${i.note}`) : null)));
-}
+const requestTitle = (r) => r.kind === "new_api" ? `New API: ${r.new_api?.title || "—"}` : r.items.map(i => i.summary || i.api_name).join(", ");
+let connectApi = null;      // API chọn sẵn ở tab Connect
 
-async function myApisPage() {
+async function myApisPage(tab) {
   const [cl, gr, rq] = await Promise.all([api("GET", "/me/client"), api("GET", "/me/grants"), api("GET", "/requests?scope=mine")]);
-  const pol = cl.policy;
-  const reload = () => route();
+  const pol = cl.policy, c = cl.client, reload = () => route();
+  if (tab) tabMem.my = tab;
 
-  // ---- client của tôi (một client, DAPI tạo khi duyệt API đầu tiên)
-  const c = cl.client;
-  const clientBody = c
-    ? [h("dl", { class: "kv" },
-        h("dt", {}, "Client ID"), h("dd", {}, h("code", {}, c.client_id), copyBtn(c.client_id)),
-        h("dt", {}, "Client secret"), h("dd", {}, h("span", { class: "mono hint" }, "••••••••••••"),
-          h("button", { onclick: () => revealSecret(reload) }, icon("key"), "Show secret")),
-        h("dt", {}, "Token URL"), h("dd", {}, h("code", {}, pol.token_url), copyBtn(pol.token_url)),
-        h("dt", {}, "Created"), h("dd", {}, fmtT(c.created_at)),
-        h("dt", {}, "Secret changed"), h("dd", {}, h("span", { title: fmtT(c.secret_at) }, ago(c.secret_at))),
-        h("dt", {}, "Last used"), h("dd", {}, ago(c.last_used_at))),
-      h("div", { class: "row" }, h("button", { class: "danger-ghost", onclick: () => regenerateSecret(c, reload) }, icon("refresh"), "Regenerate secret"),
-        h("span", { class: "hint" }, "If the secret may have leaked. The current secret and its tokens stop working at once."))]
-    : cl.last?.status === "revoked"
-      ? h("div", { class: "callout warn" }, `Your client ${cl.last.client_id} was revoked by ${cl.last.revoked_by || "an admin"} on ${fmtT(cl.last.revoked_at)}. Ask an admin to issue a new one.`)
-      : h("p", { class: "empty" }, cl.has_grants
-        ? "Your client is being set up. Reload in a minute."
-        : "You get a client automatically when an admin approves your first API. Request access from the API Catalog.");
-  const clientsCard = h("section", { class: "card pad" },
-    h("div", { class: "card-head" }, h("h2", {}, "Client credentials")),
-    h("p", { class: "hint" }, "Your programs exchange this client ID and secret for an access token, then call the APIs approved for you. Calls run as you, with your data access: do not share it."),
-    clientBody,
-    h("details", { class: "mt" }, h("summary", {}, "How to call"),
-      h("h3", {}, "1. Get an access token"),
-      codeBlock(`curl --cacert ca.crt -s ${pol.token_url} \\\n  -d grant_type=client_credentials -d client_id=$CLIENT_ID -d client_secret=$CLIENT_SECRET`),
-      h("p", { class: "hint" }, `The response has access_token, valid ${Math.round(pol.token_lifespan_sec / 60)} minutes. CA certificate: `, h("a", { href: pol.ca_url, target: "_blank", rel: "noopener" }, "ca.crt"), "."),
-      h("h3", {}, "2. Call an API"),
-      codeBlock(`curl --cacert ca.crt -H "Authorization: Bearer $TOKEN" \\\n  "${pol.base_url}/v1/..."`),
-      h("p", { class: "hint" }, "Calls must come from the IPs approved for that API. Responses carry X-DAPI-Usage and RateLimit-Remaining headers.")));
-
-  // ---- API đã được duyệt
-  const grantCols = [
-    { label: "API", render: g => h("span", {}, apiLink(g.api_name), h("div", { class: "hint mono" }, g.path)) },
-    { label: "Caller IPs", render: g => ipsView(g.ip_allow) },
-    { label: "Rate", render: g => rpmText(g) },
-    { label: "Approved", render: g => h("span", { title: g.granted_by ? `by ${g.granted_by}` : "" }, fmtT(g.granted_at)) },
-    { label: "Calls 24h", num: true, render: g => fmtN(g.calls_24h) },
+  // ---- API gọi được
+  const apisTab = () => h("section", { class: "card" }, grid([
+    { label: "API", render: g => h("a", { href: `#/catalog/${g.api_name}` }, g.summary || g.api_name) },
+    { label: "Allowed servers", render: g => ipsView(g.ip_allow) },
+    { label: "Calls per minute", num: true, render: g => fmtN(g.rate_per_min) },
     { label: "Last call", render: g => ago(g.last_call) },
-  ];
-  const grantsCard = h("section", { class: "card pad" },
-    h("div", { class: "card-head" }, h("h2", {}, "APIs you can call"),
-      gr.items.length ? h("button", { onclick: () => downloadOpenapi("mine=true", `dapi-${ME.username}-openapi.json`) }, icon("download"), "OpenAPI") : null),
-    grid(grantCols, gr.items, "None yet. Pick APIs in the API Catalog and request access."),
-    gr.tables?.length ? h("p", { class: "hint mt" }, "Read access granted for these APIs: ", gr.tables.map(t => h("code", {}, t.obj))) : null);
+    { label: "", render: g => h("button", { class: "link", onclick: () => { connectApi = g.api_name; tabMem.my = "connect"; location.hash = "#/my-apis/connect"; } }, "How to call") },
+  ], gr.items, ""));
+
+  // ---- nối chương trình: 3 bước
+  const connectTab = () => {
+    if (!c) return h("section", { class: "card pad" }, cl.last?.status === "revoked"
+      ? h("div", { class: "callout warn" }, "An admin turned off your credentials. Ask an admin to issue new ones.")
+      : h("p", { class: "empty" }, "Your credentials are being created. Reload this page in a minute."));
+    const out = h("div", {});
+    const pick = h("select", { "aria-label": "API to call" }, gr.items.map(g => h("option", { value: g.api_name, selected: g.api_name === connectApi }, g.summary || g.api_name)));
+    const load = async () => {
+      const g = gr.items.find(x => x.api_name === pick.value); connectApi = pick.value;
+      let panels = [codePanel("Request", [["cURL", `curl --cacert ca.crt -H "Authorization: Bearer $TOKEN" \\\n  "${pol.base_url}${g.path}"`]])], full = null;
+      try { const a = await api("GET", `/catalog/${g.api_name}`); panels = [requestPanel(a), responsePanel(a)].filter(Boolean); full = h("a", { href: `#/catalog/${g.api_name}` }, "All parameters and fields"); }
+      catch { /* API ẩn khỏi danh mục: chỉ hiện đường dẫn */ }
+      if (pick.value === g.api_name) out.replaceChildren(...panels, h("p", { class: "hint" }, `Works from ${(g.ip_allow || []).join(", ")}, up to ${fmtN(g.rate_per_min)} calls per minute. `, full));
+    };
+    pick.onchange = load; if (gr.items.length) load();
+    return h("section", { class: "card pad" },
+      numberedFrom(1, "Copy your credentials", h("p", {}, "They identify you. Do not share them or put them in source code."),
+        h("dl", { class: "kv" }, h("dt", {}, "Client ID"), h("dd", {}, h("code", {}, c.client_id), copyBtn(c.client_id)),
+          h("dt", {}, "Client secret"), h("dd", {}, h("button", { onclick: () => revealSecret(reload) }, icon("key"), "Show secret"))),
+        h("details", { class: "fold" }, h("summary", {}, "Secret leaked?"), h("p", {}, `Create a new one. Programs using the old secret stop working at once. Last changed ${ago(c.secret_at).toLowerCase()}.`),
+          h("button", { class: "danger-ghost", onclick: () => regenerateSecret(c, reload) }, "Create a new secret"))),
+      numberedFrom(2, "Get an access token", h("p", {}, `A token works for ${Math.round(pol.token_lifespan_sec / 60)} minutes. Reuse it, then get a new one the same way.`),
+        codeBlock(`curl --cacert ca.crt -s ${pol.token_url} \\\n  -d grant_type=client_credentials -d client_id=$CLIENT_ID -d client_secret=$CLIENT_SECRET`),
+        h("p", { class: "hint" }, "You also need the certificate file ", h("a", { href: pol.ca_url, target: "_blank", rel: "noopener" }, "ca.crt"), ".")),
+      numberedFrom(3, "Call an API", gr.items.length ? [gr.items.length > 1 ? h("label", { class: "field pick-api" }, h("span", {}, "API"), pick) : null, out] : h("p", {}, "You have no approved API right now.")),
+      gr.items.length ? h("div", { class: "row mt" }, h("button", { onclick: () => downloadOpenapi("mine=true", `dapi-${ME.username}-openapi.json`) }, icon("download"), "OpenAPI file for all my APIs")) : null);
+  };
 
   // ---- phiếu của tôi
-  const reqCols = [
-    { label: "#", render: r => h("b", {}, `#${r.id}`) },
-    { label: "Request", render: r => h("div", {}, h("b", {}, requestTitle(r)), requestItemsView(r), h("div", { class: "hint" }, `Reason: ${r.reason}`)) },
-    { label: "Status", render: r => h("span", {}, pill(r.status), r.reviewed_by ? h("div", { class: "hint" }, `by ${r.reviewed_by}`) : null, r.review_note ? h("div", { class: "hint" }, r.review_note) : null) },
-    { label: "Sent", render: r => h("span", { title: fmtT(r.created_at) }, ago(r.created_at)) },
-    { label: "", render: r => r.status === "pending" ? h("button", { class: "link danger-text", onclick: () => ask(`Cancel request #${r.id}`, [{ name: "note", label: "Note", type: "textarea" }],
-        "Cancel request", async (v) => { await api("POST", `/requests/${r.id}/cancel`, { note: v.note }); toast(`Request #${r.id} cancelled`); reload(); }, "danger") }, "Cancel") : null },
-  ];
-  const reqCard = h("section", { class: "card pad" },
-    h("div", { class: "card-head" }, h("h2", {}, "My requests"), h("a", { href: "#/catalog" }, "Open the API Catalog")),
-    grid(reqCols, rq.items, "No requests yet."));
+  const requestsTab = () => h("section", { class: "card" }, grid([
+    { label: "Request", render: r => h("div", {}, h("b", {}, requestTitle(r)), h("div", { class: "hint" }, `#${r.id} · sent ${ago(r.created_at).toLowerCase()}`)) },
+    { label: "Status", render: r => h("div", {}, pill(r.status),
+        r.status === "partial" ? r.items.map(i => h("div", { class: "hint" }, `${i.summary || i.api_name || "New API"}: ${STATUS[i.status]?.[0].toLowerCase() || i.status}`)) : null,
+        [r.review_note, ...r.items.map(i => i.note)].filter(Boolean).map(n => h("div", { class: "hint" }, n))) },
+    { label: "", render: r => r.status === "pending" ? h("button", { class: "link danger-text", onclick: () => ask(`Cancel request #${r.id}?`, [], "Cancel request",
+        async () => { await api("POST", `/requests/${r.id}/cancel`, { note: "" }); toast(`Request #${r.id} cancelled`); reload(); }, "danger") }, "Cancel") : null },
+  ], rq.items, "You have not sent any request."));
 
-  return h("div", { class: "page" },
-    h("div", { class: "page-head" }, h("div", {}, h("h1", {}, "My API Access"),
-      h("p", { class: "hint" }, "Your requests, the APIs approved for you and the client credentials your programs use to call them."))),
-    rq.pending ? h("div", { class: "callout info" }, `${rq.pending} request${rq.pending > 1 ? "s" : ""} waiting for an admin.`) : null,
-    clientsCard, grantsCard, reqCard);
+  const head = h("div", { class: "page-head" }, h("div", {}, h("h1", {}, "My API Access"), h("p", { class: "lead" }, "The APIs you can call and how to connect your program.")));
+  if (!gr.items.length && !rq.items.length && !c)
+    return h("div", { class: "page mid" }, head, h("section", { class: "card pad next" }, stepper(["Request access", "An admin approves", "Call the API"], 0),
+      h("div", { class: "next-do" }, h("p", {}, "Start by choosing the data you need."), h("a", { class: "act primary", href: "#/catalog" }, "Open the API Catalog"))));
+  const items = [["requests", `Requests${rq.pending ? ` (${rq.pending} waiting)` : ""}`, requestsTab]];
+  if (gr.items.length || c) items.unshift(["apis", "APIs", gr.items.length ? apisTab : () => h("section", { class: "card empty" }, "You have no approved API. ", h("a", { href: "#/catalog" }, "Open the API Catalog"))], ["connect", "Connect your program", connectTab]);
+  return h("div", { class: "page mid" }, head, tabView("my", items, items[0][0], (k) => history.replaceState(null, "", `#/my-apis/${k}`)));
 }
 
 // Secret đọc từ Keycloak mỗi lần xem (DAPI không lưu; mỗi lần xem ghi audit).
 function showSecret(res, title, onDone) {
   const env = `CLIENT_ID=${res.client_id}\nCLIENT_SECRET=${res.client_secret}\nTOKEN_URL=${res.token_url}\nDAPI_BASE_URL=${res.base_url}\n`;
-  const snippet = `TOKEN=$(curl --cacert ca.crt -s "$TOKEN_URL" -d grant_type=client_credentials \\\n  -d client_id="$CLIENT_ID" -d client_secret="$CLIENT_SECRET" | jq -r .access_token)\n` +
-    `curl --cacert ca.crt -H "Authorization: Bearer $TOKEN" "$DAPI_BASE_URL/v1/..."`;
   const body = h("div", { class: "dlg-b" },
-    h("div", { class: "callout warn" }, "Keep the secret out of source code and shared folders. Every view is logged."),
-    h("dl", { class: "kv" },
-      h("dt", {}, "Client ID"), h("dd", {}, h("code", {}, res.client_id)),
-      h("dt", {}, "Client secret"), h("dd", {}, h("code", { class: "secret" }, res.client_secret), copyBtn(res.client_secret)),
-      h("dt", {}, "Token URL"), h("dd", {}, h("code", {}, res.token_url)),
-      h("dt", {}, "Token lifetime"), h("dd", {}, `${Math.round(res.token_lifespan_sec / 60)} minutes`)),
-    h("div", { class: "row" },
-      h("button", { onclick: async () => { await navigator.clipboard.writeText(env); toast("Copied to clipboard"); } }, icon("copy"), "Copy as .env"),
-      h("button", { onclick: () => download(`${res.client_id}.env`, env) }, icon("download"), "Download .env"),
-      h("a", { class: "act", href: res.ca_url, target: "_blank", rel: "noopener" }, icon("download"), "CA certificate")),
-    h("h3", {}, "Use it"), h("pre", { class: "sql" }, snippet));
-  const close = dialog(title, body, h("div", { class: "dlg-f" }, h("button", { class: "primary", onclick: () => { close(); onDone?.(); } }, "Close")));
+    h("dl", { class: "kv" }, h("dt", {}, "Client ID"), h("dd", {}, h("code", {}, res.client_id)),
+      h("dt", {}, "Client secret"), h("dd", {}, h("code", { class: "secret" }, res.client_secret), copyBtn(res.client_secret))),
+    h("p", {}, "Keep the secret out of source code and shared folders. Every view is logged."),
+    h("button", { onclick: () => download(`${res.client_id}.env`, env) }, icon("download"), "Download as .env file"));
+  const close = dialog(title, body, h("div", { class: "dlg-f" }, h("button", { class: "primary", onclick: () => { close(); onDone?.(); } }, "Done")));
 }
 
 async function revealSecret(done) {
-  try { const r = await api("POST", "/me/client/secret/reveal"); showSecret(r, `Client ${r.client_id}`, done); }
+  try { const r = await api("POST", "/me/client/secret/reveal"); showSecret(r, "Your client secret", done); }
   catch (e) { toast(errText(e), "bad"); }
 }
 function regenerateSecret(c, done) {
-  ask(`Regenerate the secret of ${c.client_id}`, [{ name: "confirm", label: `Type ${c.client_id} to confirm`,
-    help: "The current secret stops working now, and tokens issued with it are rejected immediately. Update your programs with the new secret." }],
-    "Regenerate secret", async (v) => {
+  ask("Create a new secret", [{ name: "confirm", label: `Type ${c.client_id} to confirm`, help: "Programs using the current secret stop working at once, until you give them the new one." }],
+    "Create new secret", async (v) => {
       if (v.confirm.trim() !== c.client_id) throw new ApiError(400, "Type the client ID to confirm");
       const r = await api("POST", "/me/client/secret");
-      setTimeout(() => showSecret(r, `New secret for ${c.client_id}`, done), 0);
+      setTimeout(() => showSecret(r, "Your new client secret", done), 0);
     }, "danger");
 }
 function revokeClient(c, done) {
-  ask(`Revoke ${c.client_id}`, [{ name: "reason", label: "Reason", type: "textarea",
-    help: `Calls with this client stop immediately. ${c.username} gets a new client on their next approval, or when you issue one.` }],
-    "Revoke", async (v) => { await api("POST", `/clients/${c.client_id}/revoke`, { reason: v.reason }); toast(`${c.client_id} revoked`); done(); }, "danger");
+  ask(`Turn off credentials of ${c.username}`, [{ name: "reason", label: "Reason", type: "textarea",
+    help: `All programs of ${c.username} stop working at once. You can issue new credentials later.` }],
+    "Turn off", async (v) => { await api("POST", `/clients/${c.client_id}/revoke`, { reason: v.reason }); toast("Credentials turned off"); done(); }, "danger");
 }
 async function issueClient(username, done) {
-  try { const r = await api("POST", `/users/${username}/client`); toast(`Issued ${r.client?.client_id || "a client"} to ${username}`); done(); }
+  try { await api("POST", `/users/${username}/client`); toast(`New credentials issued to ${username}`); done(); }
   catch (e) { toast(errText(e), "bad"); }
 }
 
@@ -478,156 +498,147 @@ const reqState = { status: "pending" };
 
 async function requestsPage() {
   const d = await api("GET", `/requests?scope=all&status=${reqState.status}`);
-  const seg = h("div", { class: "seg", role: "tablist" }, [["pending", "Pending"], ["", "All"]].map(([k, l]) =>
-    h("button", { class: reqState.status === k ? "on" : "", "aria-selected": String(reqState.status === k), onclick: () => { reqState.status = k; route(); } }, l)));
+  const seg = h("div", { class: "seg", role: "tablist" }, [["pending", `Waiting${d.pending ? ` (${d.pending})` : ""}`], ["", "All"]].map(([k, l]) =>
+    h("button", { class: reqState.status === k ? "on" : "", role: "tab", "aria-selected": String(reqState.status === k), onclick: () => { reqState.status = k; route(); } }, l)));
   const cols = [
-    { label: "#", render: r => h("b", {}, `#${r.id}`) },
-    { label: "Requester", render: r => h("span", {}, h("b", {}, r.requester), r.requester_name ? h("div", { class: "hint" }, r.requester_name) : null) },
-    { label: "Request", render: r => h("div", {}, h("b", {}, requestTitle(r)), requestItemsView(r)) },
-    { label: "Reason", render: r => h("span", { class: "clip", title: r.reason }, r.reason) },
-    { label: "Status", render: r => pill(r.status) },
-    { label: "Sent", render: r => h("span", { title: fmtT(r.created_at) }, ago(r.created_at)) },
+    { label: "From", render: r => h("span", {}, h("b", {}, r.requester_name || r.requester), r.requester_name ? h("div", { class: "hint" }, r.requester) : null) },
+    { label: "Wants", render: r => h("a", { href: `#/admin/requests/${r.id}` }, requestTitle(r)) },
+    { label: "Purpose", render: r => h("span", { class: "clip", title: r.reason }, r.reason) },
+    ...(reqState.status ? [] : [{ label: "Status", render: r => pill(r.status) }]),
+    { label: "Sent", render: r => h("span", { class: "nowrap", title: fmtT(r.created_at) }, ago(r.created_at)) },
   ];
   cols.onclick = (r) => { location.hash = `#/admin/requests/${r.id}`; };
-  return h("div", { class: "page" },
-    h("div", { class: "page-head" }, h("div", {}, h("h1", {}, "API Requests"),
-      h("p", { class: "hint" }, "Requests from SSA users to call Data APIs. Approving grants the user read access to the API's tables (Ranger) and the API itself, with the IPs and rate you set.")),
-      seg),
-    h("section", { class: "card" }, grid(cols, d.items, reqState.status ? "No pending requests." : "No requests yet.")));
+  return h("div", { class: "page mid" },
+    h("div", { class: "page-head" }, h("div", {}, h("h1", {}, "API Requests"), h("p", { class: "lead" }, "Open a request to approve or reject it.")), seg),
+    h("section", { class: "card" }, grid(cols, d.items, reqState.status ? "Nothing is waiting for you." : "No requests yet.")));
 }
 
 async function requestReviewPage(id) {
   const r = await api("GET", `/requests/${id}`);
-  const open = r.status === "pending";
-  const reload = () => route();
+  const open = r.status === "pending", who = r.requester_name || r.requester, na = r.new_api;
   let published = [];
-  if (open && r.kind === "new_api") {
-    try { published = (await api("GET", "/apis?mine=false&limit=200&sort=name")).items.filter(a => a.status === "published"); } catch { /* chọn tay */ }
-  }
-  const err = h("div", {});
+  if (open && na) { try { published = (await api("GET", "/apis?limit=200&sort=name")).items.filter(a => a.status === "published"); } catch { /* danh sách trống */ } }
+  const err = h("div", {}), submit = h("button", { class: "primary" }), effect = h("span", { class: "hint" });
+  const drawSubmit = () => {
+    const ok = lines.filter(L => L.approve).length, no = lines.length - ok;
+    submit.textContent = !no ? (ok > 1 ? `Approve ${ok} APIs` : "Approve") : !ok ? "Reject request" : `Approve ${ok}, reject ${no}`;
+    submit.className = ok ? "primary" : "danger";
+    effect.textContent = ok ? `${who} can call the approved API${ok > 1 ? "s" : ""} right away.` : `${who} gets no access.`;
+  };
   const lines = r.items.map(it => {
     const L = { it, approve: true };
-    L.ips = h("textarea", { rows: 2, disabled: !open, value: (it.ip_allow || []).join(", ") });
-    L.rpm = h("input", { type: "number", min: 1, max: 6000, value: it.rate_per_min, disabled: !open });
-    L.note = h("input", { placeholder: "Note to the requester", disabled: !open, value: it.note || "" });
-    L.api = it.api_name ? null : h("select", { disabled: !open }, h("option", { value: "" }, "— pick the API you built —"),
-      published.map(a => h("option", { value: a.name }, `${a.name} · ${a.path}`)));
-    const tables = it.api_name ? (r.tables?.[it.api_name] || []) : [];
-    const decision = h("div", { class: "seg" });
-    const drawDecision = () => decision.replaceChildren(...[[true, "Approve"], [false, "Reject"]].map(([v, l]) =>
-      h("button", { type: "button", class: L.approve === v ? "on" : "", disabled: !open, onclick: () => { L.approve = v; drawDecision(); } }, l)));
-    drawDecision();
-    L.el = h("section", { class: "card pad review-line" },
-      h("div", { class: "card-head" },
-        h("div", {}, it.api_name ? h("h2", {}, apiLink(it.api_name), " ", h("span", { class: "hint mono" }, it.path || "")) : h("h2", {}, "New API"),
-          it.api_status && it.api_status !== "published" ? h("span", { class: "pill bad" }, `API is ${it.api_status}`) : null),
-        open ? decision : pill(it.status)),
-      L.api ? h("label", { class: "field" }, h("span", {}, "API built for this request *"), L.api,
-        h("span", { class: "hint" }, "Build it from the SQL Editor (Share as API), then pick it here.")) : null,
-      h("div", { class: "grid" },
-        h("label", { class: "field" }, h("span", {}, "Caller IPs / CIDRs"), L.ips),
-        h("label", { class: "field" }, h("span", {}, "Requests per minute"), L.rpm)),
-      h("label", { class: "field mt" }, h("span", {}, "Note"), L.note),
-      it.api_name ? h("details", { class: "mt", open: open }, h("summary", {}, `Approving grants SELECT on ${tables.length} table${tables.length === 1 ? "" : "s"}`),
-        tables.length ? tables.map(t => tableCard(t)) : h("p", { class: "hint" }, "—")) : null);
+    L.ips = h("textarea", { rows: 2, value: (it.ip_allow || []).join(", ") });
+    L.rpm = h("input", { type: "number", min: 1, max: 6000, value: it.rate_per_min });
+    L.note = h("input", { placeholder: "Example: use the summary API instead" });
+    L.api = it.api_name ? null : h("select", {}, h("option", { value: "" }, "Choose an API"), published.map(a => h("option", { value: a.name }, `${a.summary || a.name} · ${a.path}`)));
+    const tables = r.tables?.[it.api_name] || [];
+    const title = it.api_name ? h("a", { href: `#/catalog/${it.api_name}` }, it.summary || it.api_name) : "API to give";
+    if (!open) {
+      L.el = h("section", { class: "card pad" }, h("div", { class: "card-head" }, h("h2", {}, it.api_name ? title : "New API"), r.status === "cancelled" ? null : pill(it.status)),
+        h("p", {}, callerSummary({ ip_allow: it.ip_allow || [], rate_per_min: it.rate_per_min })), it.note ? h("p", { class: "hint" }, it.note) : null);
+      return L;
+    }
+    const decision = h("div", { class: "seg" }), form = h("div", {});
+    const draw = () => {
+      decision.replaceChildren(...[[true, "Approve"], [false, "Reject"]].map(([v, l]) => h("button", { type: "button", class: L.approve === v ? "on" : "", "aria-pressed": String(L.approve === v), onclick: () => { L.approve = v; draw(); drawSubmit(); } }, l)));
+      form.replaceChildren(h("div", {}, L.approve
+        ? [L.api ? h("label", { class: "field" }, h("span", {}, "API you built for this request"), L.api, h("span", { class: "hint" }, "Not built yet? Write the query in the SQL Editor, choose Share as API, then come back here.")) : null,
+           h("div", { class: "grid" }, h("label", { class: "field" }, h("span", {}, "Allowed server IP addresses"), L.ips), h("label", { class: "field" }, h("span", {}, "Calls per minute"), L.rpm)),
+           tables.length ? h("details", { class: "fold" }, h("summary", {}, `Also gives ${who} read access to ${tables.length} whole table${tables.length > 1 ? "s" : ""}`), tables.map(t => tableCard(t))) : null]
+        : h("label", { class: "field" }, h("span", {}, "Why? The requester sees this"), L.note)));
+    };
+    draw();
+    L.el = h("div", { class: "sub" }, h("div", { class: "card-head" }, h("h3", {}, title), decision),
+      it.api_status && it.api_status !== "published" ? h("div", { class: "callout bad" }, "This API is no longer published and cannot be approved.") : null, form);
     return L;
   });
-  const reviewNote = h("textarea", { rows: 2, placeholder: "Shown to the requester" });
-  const submit = h("button", { class: "primary" }, "Submit review");
   submit.onclick = async () => {
     submit.disabled = true; err.replaceChildren();
     try {
       const decisions = lines.map(L => {
-        const d = { item_id: L.it.id, approve: L.approve, note: L.note.value.trim() };
+        const d = { item_id: L.it.id, approve: L.approve, note: L.approve ? "" : L.note.value.trim() };
         if (L.approve) {
-          if (L.api) { if (!L.api.value) throw new ApiError(400, "Pick the API you built for the new-API line"); d.api_name = L.api.value; }
-          d.ip_allow = splitIps(L.ips.value);
-          d.rate_per_min = Number(L.rpm.value);
+          if (L.api) { if (!L.api.value) throw new ApiError(400, "Choose the API you built for this request."); d.api_name = L.api.value; }
+          d.ip_allow = splitIps(L.ips.value); d.rate_per_min = Number(L.rpm.value);
         }
         return d;
       });
-      const res = await api("POST", `/requests/${id}/review`, { decisions, note: reviewNote.value.trim() });
-      toast(`Request #${id} ${STATUS[res.status]?.[0].toLowerCase() || res.status}` + (res.select_granted?.length ? ` · SELECT granted on ${res.select_granted.length} table(s)` : "")
-        + (res.client_created ? ` · client ${res.client_created} created` : ""));
-      if (res.client_error) toast(`Approved, but the client was not created yet (retried automatically): ${res.client_error}`, "bad");
-      reload();
-    } catch (e) { err.replaceChildren(h("div", { class: "callout bad" }, "✕ ", errText(e))); }
+      const res = await api("POST", `/requests/${id}/review`, { decisions, note: "" });
+      toast(`Request #${id}: ${(STATUS[res.status]?.[0] || res.status).toLowerCase()}`);
+      if (res.client_error) toast("Approved. The user's credentials are not ready yet and will be created automatically.", "bad");
+      location.hash = "#/admin/requests";
+    } catch (e) { err.replaceChildren(h("div", { class: "callout bad", role: "alert" }, errText(e))); }
     finally { submit.disabled = false; }
   };
-  const na = r.new_api;
-  return h("div", { class: "page" },
+  if (open) drawSubmit();
+  const grants = r.current_grants || [];
+  const about = h("section", { class: "card pad" }, h("h2", {}, open ? "1. Read the request" : "Request"),
+    h("dl", { class: "kv" }, h("dt", {}, "From"), h("dd", {}, `${who} · ${fmtT(r.created_at)}`),
+      na ? [h("dt", {}, "Needs"), h("dd", { class: "stack" }, h("b", {}, na.title), h("span", { class: "prose" }, na.description))] : null,
+      (na?.tables || []).length ? [h("dt", {}, "Suggested tables"), h("dd", {}, na.tables.map(t => h("code", {}, t)))] : null,
+      h("dt", {}, "Purpose"), h("dd", { class: "prose" }, r.reason),
+      h("dt", {}, "Has access to"), h("dd", {}, grants.length ? grants.map(g => h("code", {}, g.api_name)) : "No API yet"),
+      r.reviewed_by ? [h("dt", {}, "Reviewed by"), h("dd", {}, `${r.reviewed_by} · ${fmtT(r.reviewed_at)}`)] : null,
+      r.review_note ? [h("dt", {}, "Note"), h("dd", {}, r.review_note)] : null));
+  return h("div", { class: "page mid" },
     h("a", { class: "back-link", href: "#/admin/requests" }, icon("chevron-left"), "API Requests"),
-    h("div", { class: "page-head" },
-      h("div", {}, h("h1", {}, `Request #${r.id}`), h("div", { class: "row" }, pill(r.status), h("span", { class: "hint" }, `from ${r.requester}${r.requester_name ? ` (${r.requester_name})` : ""} · ${fmtT(r.created_at)}`),
-        r.reviewed_by ? h("span", { class: "hint" }, `· reviewed by ${r.reviewed_by} ${fmtT(r.reviewed_at)}`) : null))),
-    h("div", { class: "cols" },
-      h("section", { class: "card pad" }, h("h2", {}, "Reason"), h("p", { class: "prose" }, r.reason),
-        r.review_note ? [h("h3", {}, "Review note"), h("p", { class: "prose" }, r.review_note)] : null),
-      h("section", { class: "card pad" }, h("h2", {}, `What ${r.requester} can call today`),
-        grid([{ label: "API", render: g => apiLink(g.api_name) }, { label: "Rate", render: g => `${fmtN(g.rate_per_min)}/min` },
-          { label: "IPs", render: g => ipsView(g.ip_allow) }, { label: "Since", render: g => fmtT(g.granted_at) }], r.current_grants || [], "Nothing yet."))),
-    na ? h("section", { class: "card pad" }, h("h2", {}, `New API: ${na.title}`), h("p", { class: "prose" }, na.description),
-      (r.new_api_tables || []).length ? [h("h3", {}, "Tables suggested"), r.new_api_tables.map(t => tableCard(t))] : null) : null,
-    err,
-    lines.map(L => L.el),
-    open ? h("section", { class: "card pad" },
-      h("label", { class: "field" }, h("span", {}, "Review note"), reviewNote),
-      h("div", { class: "row end" }, submit)) : null);
+    h("div", { class: "page-head" }, h("div", { class: "row" }, h("h1", {}, `Request #${r.id}`), open ? null : pill(r.status))),
+    about,
+    open ? h("section", { class: "card pad" }, h("h2", {}, "2. Decide"), lines.map(L => L.el)) : lines.map(L => L.el),
+    open ? h("section", { class: "card pad" }, h("h2", {}, "3. Confirm"), err, h("div", { class: "row" }, submit, effect)) : null);
 }
 
 // ================================================================== Admin › API Access
 
+const accessState = { q: "" };
 async function accessPage(username) {
-  const q = username ? `?username=${encodeURIComponent(username)}` : "";
+  if (username) return userAccessPage(username);
+  const d = await api("GET", "/grants");
+  const box = h("section", { class: "card" });
+  const q = h("input", { type: "search", placeholder: "Search user or API", "aria-label": "Search user or API", value: accessState.q });
+  const cols = [
+    { label: "User", render: u => h("a", { href: `#/admin/api-access/${u.username}` }, u.username) },
+    { label: "Can call", render: u => d.items.filter(g => g.username === u.username).map(g => g.summary || g.api_name).join(", ") },
+    { label: "Last call", render: u => h("span", { class: "nowrap" }, ago(u.last_call)) },
+    { label: "", render: u => u.clients ? null : h("span", { class: "pill warn", title: "This user cannot call any API until you issue credentials" }, "No credentials") },
+  ];
+  cols.onclick = (u) => { location.hash = `#/admin/api-access/${u.username}`; };
+  const draw = () => {
+    const s = accessState.q = q.value.trim(), l = s.toLowerCase();
+    box.replaceChildren(grid(cols, d.users.filter(u => !l || u.username.toLowerCase().includes(l)
+      || d.items.some(g => g.username === u.username && `${g.api_name} ${g.summary || ""}`.toLowerCase().includes(l))), l ? "No match." : "Nobody can call an API yet. Access starts when you approve a request."));
+  };
+  q.addEventListener("input", draw); draw();
+  return h("div", { class: "page mid" },
+    h("div", { class: "page-head" }, h("div", {}, h("h1", {}, "API Access"), h("p", { class: "lead" }, "Who can call which API. Open a user to change or remove access.")), q), box);
+}
+
+async function userAccessPage(username) {
+  const q = `?username=${encodeURIComponent(username)}`;
   const [gr, cl] = await Promise.all([api("GET", `/grants${q}`), api("GET", `/clients${q}`)]);
-  const reload = () => route();
-  const userCols = [
-    { label: "User", render: u => h("b", {}, u.username) },
-    { label: "APIs", num: true, render: u => fmtN(u.apis) },
-    { label: "Client", render: u => u.clients ? pill("active") : h("span", { class: "row tight" }, h("span", { class: "pill warn" }, "None"),
-        can("grant.manage") ? h("button", { class: "link", onclick: (e) => { e.stopPropagation(); issueClient(u.username, reload); } }, "Issue") : null) },
-    { label: "Last call", render: u => ago(u.last_call) },
-  ];
-  userCols.onclick = (u) => { location.hash = `#/admin/api-access/${u.username}`; };
-  const grantCols = [
-    ...(username ? [] : [{ label: "User", render: g => h("a", { href: `#/admin/api-access/${g.username}` }, g.username) }]),
-    { label: "API", render: g => h("span", {}, h("a", { href: `#/apis/${g.api_name}` }, g.api_name), g.api_status !== "published" ? h("span", { class: "pill bad" }, g.api_status) : null) },
-    { label: "Caller IPs", render: g => ipsView(g.ip_allow) },
-    { label: "Rate", render: g => rpmText(g) },
-    { label: "Approved", render: g => h("span", {}, fmtT(g.granted_at), h("div", { class: "hint" }, [g.granted_by, g.request_id ? `request #${g.request_id}` : null].filter(Boolean).join(" · "))) },
-    { label: "Calls 24h", num: true, render: g => fmtN(g.calls_24h) },
-    { label: "Last call", render: g => ago(g.last_call) },
-    { label: "", render: g => can("grant.manage") ? h("span", { class: "row", style: "gap: 14px" },
-        h("button", { class: "link", onclick: () => ask(`${g.username} · ${g.api_name}`, [
-          { name: "ips", label: "Caller IPs / CIDRs", type: "textarea", value: (g.ip_allow || []).join(", ") },
-          { name: "rpm", label: "Requests per minute", type: "number", min: 1, max: 6000, value: g.rate_per_min, help: "Burst is set to a tenth of this (at least 1)." },
-          { name: "note", label: "Reason", type: "textarea" }], "Save",
-          async (v) => { await api("PATCH", `/grants/${g.username}/${g.api_name}`, { ip_allow: splitIps(v.ips), rate_per_min: Number(v.rpm), note: v.note }); toast("Saved"); reload(); }) }, "Edit"),
-        h("button", { class: "link danger-text", onclick: () => ask(`Revoke ${g.api_name} from ${g.username}`, [
-          { name: "reason", label: "Reason", type: "textarea", help: "Calls stop immediately. SELECT on tables no other approved API of this user reads is revoked in Ranger." }], "Revoke",
-          async (v) => { const r = await api("POST", `/grants/${g.username}/${g.api_name}/revoke`, { reason: v.reason });
-            toast(r.error ? `Revoked; Ranger sync failed: ${r.error}` : `Revoked` + (r.revoked?.length ? ` · SELECT revoked on ${r.revoked.length} table(s)` : ""), r.error ? "bad" : "good"); reload(); }, "danger") }, "Revoke")) : null },
-  ];
-  const clientCols = [
-    ...(username ? [] : [{ label: "User", render: c => c.username }]),
-    { label: "Client ID", render: c => h("code", {}, c.client_id) },
-    { label: "Status", render: c => h("span", {}, pill(c.status), c.status === "revoked" ? h("div", { class: "hint" }, `by ${c.revoked_by || "—"} · ${fmtT(c.revoked_at)}`) : null) },
-    { label: "Created", render: c => fmtT(c.created_at) },
-    { label: "Secret changed", render: c => ago(c.secret_at) },
-    { label: "Last used", render: c => ago(c.last_used_at) },
-    { label: "", render: c => c.status === "active" ? h("button", { class: "link danger-text", onclick: () => revokeClient(c, reload) }, "Revoke") : null },
-  ];
-  return h("div", { class: "page" },
-    username ? h("a", { class: "back-link", href: "#/admin/api-access" }, icon("chevron-left"), "API Access") : null,
-    h("div", { class: "page-head" }, h("div", {}, h("h1", {}, username || "API Access"),
-      h("p", { class: "hint" }, username ? "APIs this user may call and their client credentials." : "Who can call which API, from which IPs, at what rate. Access is added by approving requests."))),
-    username ? null : h("section", { class: "card pad" }, h("h2", {}, "Users"), grid(userCols, gr.users, "No user can call an API yet.")),
-    h("section", { class: "card pad" }, h("h2", {}, "Approved APIs"), grid(grantCols, gr.items, "None")),
-    h("section", { class: "card pad" }, h("div", { class: "card-head" }, h("h2", {}, "Client credentials"),
-        username && gr.items.length && !cl.items.some(c => c.status === "active") && can("grant.manage")
-          ? h("button", { class: "primary", onclick: () => issueClient(username, reload) }, icon("plus"), "Issue client") : null),
-      h("p", { class: "hint" }, "One client per user, created by DAPI when their first API is approved."),
-      grid(clientCols, cl.items, "None")));
+  const reload = () => route(), active = cl.items.find(c => c.status === "active"), old = cl.items.filter(c => c.status !== "active");
+  const edit = (g) => ask(`Change access: ${g.summary || g.api_name}`, [
+    { name: "ips", label: "Allowed server IP addresses", type: "textarea", value: (g.ip_allow || []).join(", ") },
+    { name: "rpm", label: "Calls per minute", type: "number", min: 1, max: 6000, value: g.rate_per_min }], "Save",
+    async (v) => { await api("PATCH", `/grants/${g.username}/${g.api_name}`, { ip_allow: splitIps(v.ips), rate_per_min: Number(v.rpm), note: "" }); toast("Saved"); reload(); });
+  const remove = (g) => ask(`Remove access: ${g.summary || g.api_name}`, [{ name: "reason", label: "Reason", type: "textarea",
+    help: `${g.username}'s calls to this API stop at once. Read access to its tables is removed too, unless another approved API needs them.` }], "Remove access",
+    async (v) => { const r = await api("POST", `/grants/${g.username}/${g.api_name}/revoke`, { reason: v.reason });
+      toast(r.error ? `Calls are blocked, but table access was not removed: ${r.error}` : "Access removed", r.error ? "bad" : "good"); reload(); }, "danger");
+  return h("div", { class: "page mid" },
+    h("a", { class: "back-link", href: "#/admin/api-access" }, icon("chevron-left"), "API Access"),
+    h("div", { class: "page-head" }, h("h1", {}, username)),
+    h("section", { class: "card pad" }, h("h2", {}, "APIs this user can call"), grid([
+      { label: "API", render: g => h("span", {}, h("a", { href: `#/apis/${g.api_name}` }, g.summary || g.api_name), g.api_status !== "published" ? h("span", { class: "pill bad" }, g.api_status) : null) },
+      { label: "Allowed servers", render: g => ipsView(g.ip_allow) },
+      { label: "Calls per minute", num: true, render: g => fmtN(g.rate_per_min) },
+      { label: "Last call", render: g => h("span", { class: "nowrap" }, ago(g.last_call)) },
+      { label: "", render: g => h("span", { class: "row gap" }, h("button", { class: "link", onclick: () => edit(g) }, "Change"), h("button", { class: "link danger-text", onclick: () => remove(g) }, "Remove")) }], gr.items, "None")),
+    h("section", { class: "card pad" }, h("h2", {}, "Credentials"),
+      active ? h("div", { class: "card-head" }, h("span", {}, h("code", {}, active.client_id), h("span", { class: "hint" }, ` last used ${ago(active.last_used_at).toLowerCase()}`)), h("button", { class: "danger-ghost", onclick: () => revokeClient(active, reload) }, "Turn off"))
+        : gr.items.length ? h("div", { class: "card-head" }, h("span", {}, "No active credentials. This user cannot call any API."), h("button", { class: "primary", onclick: () => issueClient(username, reload) }, "Issue credentials"))
+        : h("p", { class: "hint" }, "Created automatically when an API is approved."),
+      old.length ? h("details", { class: "fold" }, h("summary", {}, `Turned off (${old.length})`), old.map(c => h("p", { class: "hint" }, h("code", {}, c.client_id), ` by ${c.revoked_by || "—"}, ${fmtT(c.revoked_at)}`))) : null));
 }
 
 // ------------------------------------------------------------------ điều hướng
@@ -643,18 +654,18 @@ async function refreshRequestCount() {
     b.textContent = d.pending; b.hidden = !d.pending;
   } catch { /* chỉ là số đếm */ }
 }
-// #/catalog[/<API>] · #/my-apis · #/my-exports · #/admin/requests[/<id>] · #/admin/api-access[/<user>] · #/apis[/<API>] · còn lại là SQL Editor
+// #/catalog[/<API>] · #/my-apis[/<tab>] · #/my-exports · #/admin/requests[/<id>] · #/admin/api-access[/<user>] · #/apis[/<API>] · còn lại là SQL Editor
 const ROUTES = [
   { re: /^#\/catalog(?:\/([a-z][a-z0-9_]*))?$/, page: "catalog", ok: () => can("catalog.read"),
     crumb: (k) => ["Data APIs", "API Catalog", ...(k ? [k] : [])], view: (k) => k ? catalogApiPage(k) : catalogPage() },
-  { re: /^#\/my-apis$/, page: "my-apis", ok: () => can("client.self"), crumb: () => ["Data APIs", "My API Access"], view: () => myApisPage() },
+  { re: /^#\/my-apis(?:\/(apis|connect|requests))?$/, page: "my-apis", ok: () => can("client.self"), crumb: () => ["Data APIs", "My API Access"], view: (k) => myApisPage(k) },
   { re: /^#\/my-exports$/, page: "my-exports", ok: () => can("client.self") && ME.export_enabled, crumb: () => ["Data APIs", "My Exports"], view: () => myExportsPage() },
   { re: /^#\/admin\/requests(?:\/(\d+))?$/, page: "requests", ok: () => can("request.review"),
     crumb: (k) => ["Admin", "API Requests", ...(k ? [`#${k}`] : [])], view: (k) => k ? requestReviewPage(k) : requestsPage() },
   { re: /^#\/admin\/api-access(?:\/([A-Za-z0-9][A-Za-z0-9_.-]*))?$/, page: "api-access", ok: () => can("grant.manage"),
     crumb: (k) => ["Admin", "API Access", ...(k ? [k] : [])], view: (k) => accessPage(k) },
   { re: /^#\/apis(?:\/([a-z][a-z0-9_]*))?$/, page: "apis", ok: () => can("api.read"),
-    crumb: (k) => ["Query", "Shared APIs", ...(k ? [k] : [])], view: (k) => k ? apiPage(k) : apisPage() },
+    crumb: (k) => ["Admin", "Shared APIs", ...(k ? [k] : [])], view: (k) => k ? apiPage(k) : apisPage() },
 ];
 async function route() {
   const hs = location.hash;
@@ -664,6 +675,7 @@ async function route() {
   const page = hit ? hit.page : "editor";
   $("#editor-view").hidden = page !== "editor";
   $("#admin-view").hidden = page === "editor";
+  document.body.classList.toggle("api-page", page !== "editor");
   document.querySelectorAll(".side-nav .nav").forEach(a => {
     const on = a.dataset.page === page;
     a.classList.toggle("on", on);
@@ -675,6 +687,6 @@ async function route() {
   const v = $("#admin-view");
   v.replaceChildren(h("p", { class: "hint" }, "Loading…"));
   try { v.replaceChildren(await hit.view(key)); }
-  catch (e) { v.replaceChildren(h("div", { class: "page" }, h("div", { class: "callout bad" }, "✕ ", errText(e)))); }
+  catch (e) { v.replaceChildren(h("div", { class: "page" }, h("div", { class: "callout bad" }, errText(e)))); }
 }
 window.addEventListener("hashchange", route);

@@ -23,9 +23,8 @@ from app import main as core  # noqa: E402
 
 API_DIR = core.API_DIR
 
-FIELD_ORDER = ["name", "path", "group", "owner", "tags", "summary", "description", "timeout_sec", "default_limit",
-               "max_limit", "date_range", "max_date_range_days", "cache_ttl_sec", "pagination", "stability", "sunset", "params",
-               "response", "sql"]
+FIELD_ORDER = ["name", "path", "group", "owner", "tags", "summary", "description", "timeout_sec",
+               "date_range", "max_date_range_days", "delivery", "cache_ttl_sec", "stability", "sunset", "params", "response", "sql"]
 _CAST = {"int": int, "float": float, "decimal": float, "bool": lambda v: str(v).lower() in ("1", "true", "yes")}
 
 
@@ -42,13 +41,6 @@ _Dumper.add_representer(str, _str_representer)
 
 def _empty(v: Any) -> bool:
     return v is None or v == "" or v == [] or v == {}
-
-
-def pagination_keys(pag: Optional[dict]) -> list[str]:
-    """Cột khóa phân trang dạng danh sách: `key` trong spec là một tên cột hoặc danh sách tên cột."""
-    key = (pag or {}).get("key")
-    keys = [key] if isinstance(key, str) else list(key or [])
-    return [k.strip() for k in keys if isinstance(k, str) and k.strip()]
 
 
 def clean_spec(raw: dict) -> dict:
@@ -68,24 +60,14 @@ def clean_spec(raw: dict) -> dict:
         params[name] = p
     if params:
         spec["params"] = params
-    if pag := raw.get("pagination"):
-        keys = pagination_keys(pag)
-        if keys:
-            out: dict[str, Any] = {"key": keys[0] if len(keys) == 1 else keys}
-            # initial chỉ có nghĩa khi SQL tự lọc :_after; SQL không có :_after thì Data API tự bọc SQL để phân trang
-            if core.KEYSET_PARAM in core.compile_sql(str(raw.get("sql") or ""))[1]:
-                initial = pag.get("initial")
-                initial = 0 if _empty(initial) else initial
-                if isinstance(initial, str) and initial.lstrip("-").isdigit():
-                    initial = int(initial)
-                out["initial"] = initial
-            spec["pagination"] = out
-        else:
-            spec.pop("pagination", None)
-    for k in ("timeout_sec", "default_limit", "max_limit", "max_date_range_days", "cache_ttl_sec"):
+    for k in ("timeout_sec", "max_date_range_days", "cache_ttl_sec"):
         if k in spec:
             spec[k] = int(spec[k])
-    spec.pop("resources", None)  # khóa đã bỏ (17/12), còn trong dữ liệu cũ: bỏ đi để spec qua được bước kiểm
+    # Khóa đã bỏ (resources 17/12; pagination, default_limit, max_limit và hai ngoại lệ 29/12) còn trong các phiên bản cũ:
+    # FIELD_ORDER bên dưới lọc đi, để đăng lại hay quay về bản cũ vẫn qua được bước kiểm
+    if isinstance(d := spec.get("delivery"), dict):
+        d = {**d, "exceptions": [e for e in d.get("exceptions") or [] if e not in ("first_pages", "same_moment")]}
+        spec["delivery"] = {k: v for k, v in d.items() if not _empty(v)}
     if "sql" in spec:
         spec["sql"] = "\n".join(line.rstrip() for line in str(spec["sql"]).strip().splitlines()) + "\n"
     return {k: spec[k] for k in FIELD_ORDER if k in spec}
@@ -195,72 +177,28 @@ def analyze_sql(sql: str, param_types: dict[str, str] | None = None, sr=None) ->
     sql = sql.strip()
     if not core._SELECT_RE.match(sql) or ";" in sql:
         return err("sql", "Only a single SELECT or WITH ... SELECT statement is allowed, without ';'")
-    inner = sql
-    names = list(dict.fromkeys(core.compile_sql(inner)[1]))
-    params = [{"name": n, "type": param_types.get(n) or guess_param_type(n)}
-              for n in names if n != core.KEYSET_PARAM]
+    names = list(dict.fromkeys(core.compile_sql(sql)[1]))
+    in_limit = core.limit_params(sql)
+    params = [{"name": n, "type": "int" if n in in_limit else param_types.get(n) or guess_param_type(n)} for n in names]
     # "date:yyyymmdd": cột ngày lưu dạng số -> chạy thử với số 20000101
     bind = {p["name"]: (20000101 if p["type"] == "date:yyyymmdd" else core._PROBE_SAMPLE.get(p["type"], ""))
             for p in params}
-    bind[core.KEYSET_PARAM] = 0
-    probe_sql, order = core.compile_sql(f"SELECT * FROM (\n{inner}\n) _probe LIMIT 0")
+    probe_sql, order = core.compile_sql(f"SELECT * FROM (\n{sql}\n) _probe LIMIT 0")
     try:
         cols = (sr or core.db).describe(probe_sql, tuple(bind[n] for n in order), 30)
     except core.ApiError as e:
         return err("sql", explain_sql_error(sql, f"{e.__cause__ or e.body.message}", line_offset=1))
-    names_out = [c for c, _ in cols]
-    return {"ok": True, "params": params, "columns": [{"name": c, "type": sql_type(t)} for c, t in cols],
-            "uses_keyset": core.KEYSET_PARAM in names,
-            "suggested_key": suggest_key(inner, names_out)}
+    return {"ok": True, "params": params, "columns": [{"name": c, "type": sql_type(t)} for c, t in cols]}
 
 
-def suggest_key(sql: str, columns: list[str]) -> list[str]:
-    """Đề xuất khóa phân trang (mọi API đều phân trang) trong các cột trả về:
-      1. cột tên id hoặc *_id;
-      2. câu ngoài cùng có GROUP BY: các cột GROUP BY (tổ hợp duy nhất theo định nghĩa). Mỗi biểu thức GROUP BY phải
-         ứng với một cột trả về: cùng tên, bí danh của đúng biểu thức đó, hoặc số thứ tự (GROUP BY 1, 2);
-      3. câu không đọc bảng nào (một dòng): cột đầu.
-    Không đoán được: [] (người đăng tự chọn). Đề xuất có thể sai (vd id trùng, cột NULL): bước chạy thử cảnh báo."""
-    ids = [c for c in columns if re.search(r"(^id$|_id$)", c, re.I)]
-    if ids:
-        return ids[:1]
-    import sqlglot
-    from sqlglot import exp
-
-    try:
-        tree = sqlglot.parse_one(_mask_for_parse(sql), read="starrocks")
-    except sqlglot.errors.ParseError:
-        return []
-    if not isinstance(tree, exp.Select):   # UNION, ...: không đoán
-        return []
-    by_lower = {c.lower(): c for c in columns}
-    if not (tree.args.get("from") or tree.args.get("from_")):
-        return columns[:1]
-    group = tree.args.get("group")
-    if not group or not group.expressions:
-        return []
-    aliases = {p.this: p.alias for p in tree.expressions if isinstance(p, exp.Alias)}
-    keys: list[str] = []
-    for e in group.expressions:
-        name = None
-        if isinstance(e, exp.Literal) and e.is_int and 1 <= int(e.this) <= len(columns):
-            name = columns[int(e.this) - 1]
-        elif e in aliases and aliases[e].lower() in by_lower:
-            name = by_lower[aliases[e].lower()]
-        elif isinstance(e, exp.Column) and e.name.lower() in by_lower:
-            name = by_lower[e.name.lower()]
-        if name is None:
-            return []
-        if name not in keys:
-            keys.append(name)
-    return keys if len(keys) <= core.MAX_KEYSET_COLUMNS else []
-
-
-async def preview(raw_spec: dict, params: dict[str, Any], sr=None) -> dict:
-    """Chạy đúng đường xử lý của Data API (kiểm tham số, khoảng ngày, LIMIT, keyset), không cache."""
+async def preview(raw_spec: dict, params: dict[str, Any], sr=None, max_rows: int = 0) -> dict:
+    """Chạy đúng đường xử lý của Data API (kiểm tham số, khoảng ngày, kiểu cột), không cache. Luôn chạy đồng bộ, kể cả
+    API chỉ xuất file. Khác gọi thật ở một điểm: kết quả quá trần một response (hoặc quá max_rows dòng, nếu khác 0) thì
+    trả phần đầu với more = True. Kèm bytes (cỡ JSON) và sql_ms (chờ StarRocks chạy + trả dòng, không gồm mở kết nối và
+    giải mã)."""
     spec = clean_spec(raw_spec)
     try:
-        model = core.ApiSpec.model_validate({**spec, "cache_ttl_sec": 0})
+        model = core.ApiSpec.model_validate({**spec, "cache_ttl_sec": 0, "delivery": None})
     except ValidationError as e:
         return {"status": 400, "body": {"error": {"code": "INVALID_SPEC", "message": str(e)}}}
     api = core.build_api(model)
@@ -271,16 +209,23 @@ async def preview(raw_spec: dict, params: dict[str, Any], sr=None) -> dict:
                                                   "details": json.loads(e.json(include_url=False))}}}
     request = Request({"type": "http", "method": "GET", "path": model.path, "headers": [], "query_string": b""})
     try:
-        resp = await core.execute(api, q, request, sr)
+        resp = await core.execute(api, q, request, sr, sample=max_rows)
     except core.ApiError as e:
         detail = e.body.model_dump(exclude_none=True)
         if e.__cause__ is not None:
             detail["cause"] = str(e.__cause__)  # chỉ hiện ở giao diện quản trị, Data API không trả chi tiết này
         return {"status": e.status, "body": {"error": detail}}
-    return {"status": 200, "body": json.loads(resp.body)}
+    raw = resp.read()
+    return {"status": 200, "body": json.loads(raw), "bytes": len(raw), "more": resp.more,
+            "sql_ms": round(resp.timing.get("exec", 0) + resp.timing.get("wait", 0), 1)}
 
 
 # --------------------------------------------------------------------------- thay đổi gây vỡ (breaking change)
+
+
+def delivery_mode(spec: dict) -> str:
+    """Cách trả dữ liệu của một spec: sync | both | async. Spec chưa có công tắc: gọi được cả hai cách."""
+    return (spec.get("delivery") or {}).get("mode") or "both"
 
 
 def breaking_changes(old: dict, new: dict) -> list[str]:
@@ -307,28 +252,32 @@ def breaking_changes(old: dict, new: dict) -> list[str]:
     for n, p in new_p.items():
         if n not in old_p and p.get("required"):
             out.append(f"New required parameter '{n}'")
-    if int(new.get("max_limit", 1000)) < int(old.get("max_limit", 1000)):
-        out.append(f"max_limit reduced {old.get('max_limit', 1000)} -> {new.get('max_limit', 1000)}")
     o_days, n_days = old.get("max_date_range_days"), new.get("max_date_range_days")
     if n_days and (not o_days or int(n_days) < int(o_days)):
         out.append(f"Max date range reduced {o_days or 'unlimited'} -> {n_days} days")
-    if old.get("pagination") and pagination_keys(old.get("pagination")) != pagination_keys(new.get("pagination")):
-        out.append("Keyset pagination changed or removed: existing next_cursor values become invalid")
+    o_mode, n_mode = delivery_mode(old), delivery_mode(new)
+    if n_mode == "async" and o_mode != "async":
+        out.append("Synchronous calls are no longer answered: callers must add disposition=export and download files")
+    if n_mode == "sync" and o_mode != "sync":
+        out.append("File export is no longer offered: calls with disposition=export get 400")
     return out
 
 
 # --------------------------------------------------------------------------- test mẫu (học từ Fusio Test Runner)
 
 
+PREVIEW_ROWS = 200   # chạy thử để xem / kiểm định kỳ: lấy chừng này dòng đầu, không kéo cả kết quả
+
+
 async def run_sample(raw_spec: dict, params: dict[str, Any], sr=None) -> dict:
-    """Gọi thật với tham số mẫu đã lưu: phải 200 và mọi dòng khớp schema response (execute đã kiểm từng dòng,
-    lệch thì trả 500 SCHEMA_DRIFT)."""
-    res = await preview(raw_spec, params, sr)
+    """Gọi thật với tham số mẫu đã lưu: phải 200 và các dòng đầu khớp schema response (execute đã kiểm từng
+    dòng, lệch thì trả 500 SCHEMA_DRIFT)."""
+    res = await preview(raw_spec, params, sr, PREVIEW_ROWS)
     body = res.get("body") or {}
     if res["status"] != 200:
         err_ = body.get("error", {})
         return {"ok": False, "status": res["status"], "error": f"{err_.get('code')}: {err_.get('cause') or err_.get('message')}"}
-    return {"ok": True, "status": 200, "rows": len(body.get("items", [])), "has_more": body.get("has_more")}
+    return {"ok": True, "status": 200, "rows": len(body.get("items", [])), "more": res["more"]}
 
 
 # --------------------------------------------------------------------------- danh mục bảng (học từ Fusio Connection/Database)

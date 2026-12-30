@@ -6,9 +6,9 @@ bằng chính danh tính đó trên StarRocks (user JWT), nên người không �
 
 Chạy trong mạng poc-data-api-net (trên VPS):
   docker run --rm --network poc-data-api-net -e SSA_SIM_CLIENT_SECRET -e LDAP_USER_PASSWORD \
-    -v ./tests/e2e/ssa_sim.py:/ssa.py:ro python:3.12-slim python -I -X utf8 /ssa.py <user> <api_name> <bảng> [nhóm]
+    -v ./tests/e2e/ssa_sim.py:/ssa.py:ro python:3.12-slim python -I -X utf8 /ssa.py <user> <api_name> <bảng>
   vd: ... /ssa.py binh.tran ssa_cdr_detail iceberg_catalog.telecom.cdr_detail      -> bị từ chối (PII)
-      ... /ssa.py an.nguyen ssa_cdr_detail iceberg_catalog.telecom.cdr_detail admins -> đăng được
+      ... /ssa.py an.nguyen ssa_cdr_detail iceberg_catalog.telecom.cdr_detail       -> đăng được
 Không in token hay secret."""
 import base64
 import json
@@ -22,7 +22,6 @@ KC = os.environ.get("KEYCLOAK_URL", "http://keycloak:8080") + "/realms/poc/proto
 PORTAL = os.environ.get("DAPI_PORTAL_URL", "http://dapi-portal:8095") + "/portal/api"
 
 user, name, table = sys.argv[1:4]
-group = sys.argv[4] if len(sys.argv) > 4 else None
 
 
 def call(method, url, body=None, token=None, form=False):
@@ -53,15 +52,27 @@ sql = (f"SELECT province, COUNT(*) AS calls\nFROM {table}\nWHERE call_date BETWE
 st, r = call("POST", f"{PORTAL}/analyze", {"sql": sql}, at)
 print(f"[ssa] analyze -> HTTP {st}: ok={r.get('ok')} objects={r.get('objects')} {r.get('error') or r.get('detail') or ''}")
 
-spec = {"name": name, "path": f"/v1/ssa/{name}", "group": "ssa", "owner": f"ssa:{user}",
-        "summary": f"Đăng từ SSA bởi {user}", "max_date_range_days": 31, "date_range": ["from_date", "to_date"],
+spec = {"name": name, "path": f"/v1/ssa/{name}", "group": "ssa",
+        "summary": f"Đăng từ SSA bởi {user}",
+        "description": "Số cuộc gọi theo tỉnh trong khoảng ngày, mỗi dòng là một tỉnh.", "max_date_range_days": 31, "date_range": ["from_date", "to_date"],
         "params": {"from_date": {"type": "date", "required": True}, "to_date": {"type": "date", "required": True}},
         "response": {"province": "str", "calls": "int"}, "sql": sql}
-test = {"from_date": "2026-11-01", "to_date": "2026-11-07"}
+test = {"from_date": "2025-12-25", "to_date": "2025-12-31"}   # dữ liệu mẫu: cả năm 2025
 st, r = call("PUT", f"{PORTAL}/apis/{name}/draft", {"spec": spec, "note": "SSA publish query as API",
                                                     "test_params": test}, at)
 print(f"[ssa] lưu nháp -> HTTP {st}: {r}")
 if st != 200:
     sys.exit(1)
-st, r = call("POST", f"{PORTAL}/apis/{name}/publish", {"note": "SSA", "owner_group": group}, at)
+# Công tắc đồng bộ / bất đồng bộ: chưa chọn thì không đăng được; kết quả nhỏ (vài chục tỉnh) chỉ được chọn sync
+st, r = call("POST", f"{PORTAL}/delivery/check", {"spec": spec, "test_params": test}, at)
+print(f"[ssa] đo -> HTTP {st}: allowed={r.get('allowed')} measured={r.get('measured')} {r.get('error') or ''}")
+for mode in (None, "async", "sync"):
+    spec["delivery"] = {"mode": mode} if mode else None
+    st, r = call("PUT", f"{PORTAL}/apis/{name}/draft", {"spec": spec, "note": "SSA publish query as API",
+                                                        "test_params": test}, at)
+    if mode != "sync":
+        st, r = call("POST", f"{PORTAL}/apis/{name}/publish", {"note": "SSA"}, at)
+        print(f"[ssa] đăng với delivery={mode} (phải bị từ chối) -> HTTP {st}: ok={r.get('ok')} "
+              f"{r.get('error') or r.get('detail')}")
+st, r = call("POST", f"{PORTAL}/apis/{name}/publish", {"note": "SSA"}, at)
 print(f"[ssa] đăng -> HTTP {st}: {json.dumps(r, ensure_ascii=False)[:600]}")

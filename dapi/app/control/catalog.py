@@ -7,14 +7,17 @@ theo kiểu), không chạy SQL. Mô tả bảng/cột: production lấy từ Op
 """
 
 import datetime as dt
+import json
 import logging
 import re
 import time
+from types import SimpleNamespace
 from typing import Any, Optional
 
 import yaml
 from fastapi import APIRouter, Depends, HTTPException
 
+from app import apitools as tools
 from app import export as xp
 from app import main as core
 
@@ -206,8 +209,6 @@ def explain(spec: dict) -> Optional[dict]:
     for w in [x for x in tree.find_all(exp.Where, exp.Having)]:
         for c in conjuncts(w.this):
             ps = params_in(c)
-            if ps and all(p.startswith("_") for p in ps):   # :_after... của phân trang keyset, đã có mục Paging
-                continue
             if not ps:
                 fixed += 1
                 continue
@@ -251,43 +252,81 @@ def describe(spec: dict, tables: list[dict], test_params: dict) -> dict:
             "max_length": p.get("max_length"),
             "note": "Send YYYY-MM-DD; stored as a yyyymmdd number" if p.get("format") == "yyyymmdd" else None,
             "example": _param_example(n, p, test_params)})
-    max_limit, default_limit = spec.get("max_limit", 1000), spec.get("default_limit", 100)
-    params.append({"name": "limit", "in": "query", "required": False, "type": "integer", "dapi_type": "int",
-                   "description": f"Rows per page, at most {max_limit}", "default": default_limit,
-                   "minimum": 1, "maximum": max_limit, "example": None})
-    keys = core.PaginationSpec.model_validate(spec["pagination"]).keys if spec.get("pagination") else []
-    if keys:
-        params.append({"name": "cursor", "in": "query", "required": False, "type": "string", "dapi_type": "str",
-                       "description": "next_cursor from the previous page; omit for the first page", "example": None})
     columns = [{"name": c, **_oa(t), "dapi_type": t,
                 "description": (docs.get(c.lower()) or {}).get("description"),
                 "example": _example_value(t, docs.get(c.lower()))} for c, t in (spec.get("response") or {}).items()]
     row = {c["name"]: c["example"] for c in columns}
-    query = "&".join(f"{p['name']}={p['example']}" for p in params if p["example"] is not None and p["required"]
-                     or (p["name"] in test_params and p["example"] is not None))
+    sent = {p["name"]: p["example"] for p in sorted(params, key=lambda p: (not p["required"], p["name"]))
+            if p["example"] is not None and (p["required"] or p["name"] in test_params)}
+    query = "&".join(f"{k}={v}" for k, v in sent.items())
     url = f"{S.PUBLIC_API_URL}{spec['path']}" + (f"?{query}" if query else "")
-    rules = []
+    mode = tools.delivery_mode(spec)
+    rules = {"sync": ["Returns JSON only; file export is not offered"] if xp.ENABLED else [],
+             "async": ["Returns files only: disposition=export is required"]}.get(mode, [])
     if spec.get("date_range") and spec.get("max_date_range_days"):
         a, b = spec["date_range"]
         rules.append(f"{a} to {b} spans at most {spec['max_date_range_days']} days")
-    if keys:
-        rules.append(f"Paged by {', '.join(keys)}: when has_more is true, call again with cursor=next_cursor")
+    if mode != "async" and core.RESPONSE_MAX_BYTES:
+        rules.append(f"The whole result comes in one response of at most {core.RESPONSE_MAX_BYTES / 1048576:g} MB. A larger "
+                     "result gets 422 RESULT_TOO_LARGE and no rows: narrow the parameters"
+                     + (" or use disposition=export" if xp.ENABLED and mode == "both" else ""))
     if spec.get("cache_ttl_sec"):
         rules.append(f"Results are cached for {spec['cache_ttl_sec']} s")
-    rules.append(f"Times out after {spec.get('timeout_sec', 60)} s")
+    if mode != "async":
+        rules.append(f"Times out after {spec.get('timeout_sec', 60)} s")
     return {
+        "delivery": mode,
+        "limits": {"timeout_sec": spec.get("timeout_sec", 60), "max_response_mb": core.RESPONSE_MAX_BYTES / 1048576 or None,
+                   "max_date_range_days": spec.get("max_date_range_days"), "cache_ttl_sec": spec.get("cache_ttl_sec", 0)},
         "params": params,
-        "response": {"columns": columns, "envelope": ["items", "has_more", "next_cursor"]},
+        "response": {"columns": columns, "envelope": ["items"]},
         "example": {
             "request": url,
             "curl": ("curl --cacert ca.crt -H \"Authorization: Bearer $TOKEN\" \\\n  \"" + url + "\""),
             "token": (f"curl --cacert ca.crt -s {S.PUBLIC_API_URL}/oauth/token \\\n"
                       "  -d grant_type=client_credentials -d client_id=$CLIENT_ID -d client_secret=$CLIENT_SECRET"),
-            "response": {"items": [row], "has_more": bool(keys), "next_cursor": "eyJrIjpbLi4uXX0" if keys else None},
+            "python": _python_example(f"{S.PUBLIC_API_URL}{spec['path']}", sent, spec.get("timeout_sec", 60)),
+            "response": {"items": [row]},
         },
+        "errors": _errors(spec, params, sent, mode) if mode != "async" else [],
         "rules": rules,
-        "export": _export_doc(url) if xp.ENABLED else None,
+        "export": _export_doc(url) if xp.ENABLED and mode != "sync" else None,
     }
+
+
+def _python_example(url: str, sent: dict, timeout_sec: int) -> str:
+    args = "".join(f"        {json.dumps(k)}: {json.dumps(str(v), ensure_ascii=False)},\n" for k, v in sent.items())
+    return ("import requests\n\nr = requests.get(\n" f"    {json.dumps(url)},\n"
+            + (f"    params={{\n{args}    }},\n" if args else "")
+            + '    headers={"Authorization": f"Bearer {token}"},\n'
+            + f'    verify="ca.crt",\n    timeout={timeout_sec + 5},\n)\n' + 'r.raise_for_status()\nrows = r.json()["items"]')
+
+
+def _errors(spec: dict, params: list[dict], sent: dict, mode: str) -> list[dict]:
+    """Lỗi bên gọi hay gặp, kèm body đúng như guard.py / main.py trả về (đổi thông báo ở đó thì sửa cả ở đây)."""
+    name, need = spec["name"], next((p["name"] for p in sorted(params, key=lambda p: p["name"]) if p["required"]), None)
+    detail = ({"type": "missing", "loc": ["query", need], "msg": "Field required",
+               "input": {k: str(v) for k, v in sent.items() if k != need}} if need else
+              {"type": "extra_forbidden", "loc": ["query", "abc"], "msg": "Extra inputs are not permitted", "input": "1"})
+    rows = [
+        (400, "INVALID_PARAMS", "A parameter is missing, unknown or out of range. See details.",
+         {"message": "Invalid parameters", "details": [detail]}),
+        (401, "TOKEN_EXPIRED", "The token is missing, wrong or expired. Get a new one.",
+         {"message": "Token expired", "hint": "Request a new token from the token endpoint"}),
+        (403, "API_NOT_GRANTED", "You have no access to this API, or you call from a server that is not allowed.",
+         {"message": f"You have not been granted access to {name}",
+          "hint": "Request access in SSA (API catalog > Request access)"}),
+        (429, "RATE_LIMITED", "Too many calls. Wait the number of seconds in the Retry-After header.",
+         {"message": f"Rate limit of 60 requests per minute on {name} exceeded",
+          "hint": "Slow down and retry after Retry-After seconds"}),
+        (504, "QUERY_TIMEOUT", "The query took too long. Ask for less data.",
+         {"message": f"Query exceeded {spec.get('timeout_sec', 60)}s", "hint": "Narrow the date range or add filters"}),
+    ]
+    if core.RESPONSE_MAX_BYTES:
+        big = core._too_large(SimpleNamespace(delivery_mode=mode)).body
+        rows.insert(3, (422, big.code, "The result is too large and no rows are returned. Ask for less data per call.",
+                        {"message": big.message, "hint": big.hint}))
+    return [{"status": s, "code": c, "meaning": m, "body": {"error": {"code": c, **b}}} for s, c, m, b in rows]
 
 
 def _export_doc(url: str) -> dict:
@@ -296,8 +335,7 @@ def _export_doc(url: str) -> dict:
     return {
         "params": [
             {"name": "disposition", "type": "string", "dapi_type": "str", "default": "inline", "required": False,
-             "description": "inline: rows in the response (pages of at most 25 MB). export: the whole result is "
-                            "written to files; limit and cursor are ignored", "example": "export"},
+             "description": "inline: rows in the response. export: the result is written to files", "example": "export"},
             {"name": "format", "type": "string", "dapi_type": "str", "default": "parquet", "required": False,
              "description": "File format for export: parquet or csv", "example": "parquet"},
             {"name": "wait_timeout", "type": "integer", "dapi_type": "int", "default": xp.WAIT_DEFAULT_SEC,
@@ -347,7 +385,7 @@ def openapi_for(spec_all: dict, paths: set[str], title: str) -> dict:
 
 async def visible_apis(name: Optional[str] = None) -> list[dict]:
     return await db.fetch(
-        "SELECT a.name, a.path, a.grp, a.summary, a.owner_group, a.updated_at, v.version, v.spec, v.published_at, "
+        "SELECT a.name, a.path, a.grp, a.summary, a.updated_at, v.version, v.spec, v.published_at, "
         "v.test_params FROM api a JOIN api_version v ON v.api_name = a.name AND v.version = a.published_version "
         "WHERE a.status = 'published' AND a.visible AND (%s::text IS NULL OR a.name = %s) ORDER BY a.grp, a.name",
         name, name)
@@ -434,11 +472,8 @@ async def get_catalog_api(name: str, user: User = Depends(require("catalog.read"
     return {
         "name": name, "path": sp["path"], "method": "GET", "group": sp.get("group"), "summary": sp.get("summary"),
         "description": sp.get("description"), "tags": sp.get("tags") or [], "stability": sp.get("stability", "stable"),
-        "sunset": sp.get("sunset"), "owner": sp.get("owner"), "owner_group": r["owner_group"],
+        "sunset": sp.get("sunset"), "owner": sp.get("owner"),
         "version": r["version"], "published_at": r["published_at"],
-        "limits": {"timeout_sec": sp.get("timeout_sec", 60), "default_limit": sp.get("default_limit", 100),
-                   "max_limit": sp.get("max_limit", 1000), "max_date_range_days": sp.get("max_date_range_days"),
-                   "cache_ttl_sec": sp.get("cache_ttl_sec", 0)},
         **describe(sp, tables, r["test_params"] or {}),
         "how_it_works": explain(sp),
         "tables": tables,

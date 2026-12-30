@@ -1,0 +1,59 @@
+# promtool test rules rules_test.yml: mỗi kiểu nghẽn phải ra đúng một kết luận, bình thường thì không ra gì.
+rule_files: [rules.yml]
+evaluation_interval: 10s
+tests:
+  - name: bình thường
+    interval: 10s
+    input_series:
+      - {series: 'dapi_process_cpu_seconds_total{worker="8"}', values: '0+2x60'}
+      - {series: 'dapi_pressure_errors_total{where="starrocks"}', values: '0x60'}
+      - {series: 'dapi_export_slots', values: '4x60'}
+      - {series: 'dapi_export_slots_busy', values: '4x60'}
+      - {series: 'dapi_export_queue_jobs', values: '0x60'}
+      - {series: 'up{job="dapi-api"}', values: '1x60'}
+    promql_expr_test:
+      - {expr: 'sum({__name__=~"dapi:bottleneck:.*"})', eval_time: 5m, exp_samples: [{labels: '{}', value: 0}]}
+      - {expr: 'count({__name__=~"dapi:bottleneck:.*"})', eval_time: 5m, exp_samples: [{labels: '{}', value: 4}]}
+      - {expr: 'count(ALERTS)', eval_time: 5m, exp_samples: []}
+  - name: pod dapi-api hết CPU (9,5 giây CPU mỗi 10 giây)
+    interval: 10s
+    input_series:
+      - {series: 'dapi_process_cpu_seconds_total{worker="8"}', values: '0+9.5x60'}
+      - {series: 'dapi_process_cpu_seconds_total{worker="9"}', values: '0+1x60'}
+      - {series: 'dapi_export_slots', values: '4x60'}
+      - {series: 'up{job="dapi-api"}', values: '1x60'}
+    promql_expr_test:
+      - {expr: 'dapi:bottleneck:api_pod', eval_time: 5m, exp_samples: [{labels: 'dapi:bottleneck:api_pod', value: 1}]}
+      - {expr: 'count by (alertname) (ALERTS{alertstate="firing"})', eval_time: 5m, exp_samples: [{labels: '{alertname="DapiApiPodSaturated"}', value: 1}]}
+  - name: một lỗi StarRocks duy nhất cũng thấy ngay, chưa đủ 1 phút thì chưa cảnh báo
+    interval: 10s
+    input_series:
+      - {series: 'dapi_pressure_errors_total{where="starrocks"}', values: '0x29 1x30'}
+      - {series: 'dapi_export_slots', values: '4x60'}
+      - {series: 'up{job="dapi-api"}', values: '1x60'}
+    promql_expr_test:
+      - {expr: 'dapi:bottleneck:starrocks', eval_time: 5m20s, exp_samples: [{labels: 'dapi:bottleneck:starrocks', value: 1}]}
+      - {expr: 'dapi:bottleneck:api_pod', eval_time: 5m20s, exp_samples: [{labels: 'dapi:bottleneck:api_pod', value: 0}]}
+      - {expr: 'count(ALERTS{alertstate="firing"})', eval_time: 5m20s, exp_samples: []}
+      - {expr: 'dapi:bottleneck:starrocks', eval_time: 9m, exp_samples: [{labels: 'dapi:bottleneck:starrocks', value: 0}]}
+  - name: slot đầy, có job chờ (hai pod cùng báo một hàng đợi)
+    interval: 10s
+    input_series:
+      - {series: 'dapi_export_slots{instance="w1"}', values: '2x60'}
+      - {series: 'dapi_export_slots{instance="w2"}', values: '2x60'}
+      - {series: 'dapi_export_slots_busy{instance="w1"}', values: '2x60'}
+      - {series: 'dapi_export_slots_busy{instance="w2"}', values: '2x60'}
+      - {series: 'dapi_export_queue_jobs{instance="a1"}', values: '5x60'}
+      - {series: 'dapi_export_queue_jobs{instance="a2"}', values: '5x60'}
+      - {series: 'up{job="dapi-api"}', values: '1x60'}
+    promql_expr_test:
+      - {expr: 'dapi:export_queue_jobs:max', eval_time: 5m, exp_samples: [{labels: 'dapi:export_queue_jobs:max', value: 5}]}
+      - {expr: 'count by (alertname) (ALERTS{alertstate="firing"})', eval_time: 5m, exp_samples: [{labels: '{alertname="DapiExportSlotsFull"}', value: 1}]}
+  - name: mất hết worker
+    interval: 10s
+    input_series:
+      - {series: 'dapi_export_queue_jobs', values: '1x60'}
+      - {series: 'up{job="dapi-api"}', values: '1x60'}
+    promql_expr_test:
+      - {expr: 'dapi:bottleneck:export_slots', eval_time: 5m, exp_samples: [{labels: 'dapi:bottleneck:export_slots', value: 1}]}
+      - {expr: 'count by (alertname) (ALERTS{alertstate="firing"})', eval_time: 5m, exp_samples: [{labels: '{alertname="DapiExportNoWorker"}', value: 1}]}

@@ -1,4 +1,4 @@
-"""Hệ thống kết nối mẫu gọi Data API Platform (mạng partner-net) qua https://netserve:9443.
+"""Hệ thống kết nối mẫu gọi Data API (mạng partner-net) qua https://netserve:9443.
 
 Chạy:  docker compose run --rm -e DAPI_CLIENT_ID=dapi-... -e DAPI_CLIENT_SECRET=... dapi-client
 (client_id / client_secret: người dùng tự tạo trong SSA › My API access › Clients)

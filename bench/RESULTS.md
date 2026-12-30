@@ -10,7 +10,8 @@
      Nguồn: [Execute a SQL statement](https://docs.databricks.com/api/statement-execution/v1/execute-statement) (API
      reference, mục `disposition`) và [Statement Execution API: Run SQL on warehouses](https://docs.databricks.com/aws/en/dev-tools/sql-execution-tutorial).
 2. **Một request đơn lẻ:** pod 1 CPU / 1 GB trả được tới khoảng 270 MB JSON (bảng 50 cột, 200 000 dòng, mất 8,3 s). Lúc
-   đó RAM đã sát trần. Tới 673 MB thì pod chết vì hết RAM.
+   đó RAM đã sát trần. Tới 673 MB thì pod chết vì hết RAM. (Trước khi dựng theo lô; giờ cùng request đó
+   RAM đỉnh khoảng 366 MB, mục 12.)
 3. **Nhiều request lớn cùng lúc:**
    - **Tới 4 request:** chạy ổn.
    - **8 request với bảng 50 cột:** thời gian thất thường, mỗi request thường mất 8–22 s, có request tới 40 s.
@@ -86,7 +87,7 @@ sách response (mục 8). Bật lên thì request lớn hơn 25 MB bị cắt th
 | 50 cột, 500 000 dòng | 673 MB | **OOM** | |
 
 **Cách đọc bảng:**
-- **RAM:** gấp **3,5–5 lần** dung lượng JSON.
+- **RAM:** gấp **3,5–5 lần** dung lượng JSON. (Đo trước khi dựng theo lô; hiện còn 1–1,6 lần, xem mục 12.)
 - **Tốc độ:** một CPU trả được khoảng **20–28 MB JSON mỗi giây** với bảng 50 cột, và khoảng 150 000 dòng mỗi giây với
   bảng 5 cột.
 - **Thời gian đi đâu:** khoảng 60–70% là bước nhận và giải mã dữ liệu từ StarRocks. Phần còn lại phần lớn là bước dựng JSON.
@@ -167,7 +168,7 @@ Pod lớn hơn thì tính lại theo cùng công thức:
    cùng nhận dữ liệu sẽ giành nhau và tất cả cùng chậm, xem phụ lục.
 2. **Dựng JSON/CSV thẳng từ dữ liệu nhận được.**
    - Kiểu dữ liệu được kiểm một lần cho mỗi cột, không tạo object cho từng dòng.
-   - Làm theo lô 2 000 dòng, lô nào xong thì giải phóng RAM ngay.
+   - Từ 25/12: nhận lô 1 000 dòng nào thì dựng và giải phóng lô đó ngay, không gom cả trang (mục 12).
    - Kiểu cột lạ (ví dụ LARGEINT) thì dựng qua model Pydantic từng dòng, chậm hơn nhưng cho cùng kết quả.
 3. **Bước dựng JSON/CSV chạy riêng,** không chặn các request khác.
 4. **Cột có NULL trả `null`** trong JSON và ô trống trong CSV. Riêng cột dùng để phân trang thì NULL báo lỗi 500, vì
@@ -194,6 +195,10 @@ Pod lớn hơn thì tính lại theo cùng công thức:
 | StarRocks 3.5: `IF(cond, NULL, cột_VARBINARY)` báo lỗi cast | Lỗi của StarRocks, không phải DAPI | Dùng `CASE WHEN` thay thế |
 
 ## 8. Ngân sách response (thử nghiệm)
+
+> **Từ 29/12/2026 DAPI không còn phân trang**, nên không còn thu nhỏ trang: kết quả quá 25 MB trả `422 RESULT_TOO_LARGE`,
+> ngân sách tính theo byte thật đã dựng (không ước lượng trước) và hết chỗ thì trả `503 OVERLOADED`. Các số đo dưới đây là
+> của cách cũ, chưa đo lại.
 
 **Cách hoạt động** ([main.py](../dapi/app/main.py), hàm `plan_page`):
 
@@ -295,15 +300,14 @@ vẫn chạy tiếp, client hỏi trạng thái sau.
 - BigQuery: `jobs.query` mặc định chờ 10 s, sau đó trả `jobComplete=false`
   ([jobs.query](https://docs.cloud.google.com/bigquery/docs/reference/rest/v2/jobs/query)).
 
-**Ngưỡng đề xuất** (chưa đo, cần kiểm):
+**Ngưỡng đã chốt** (24/12, thay mốc 250 MB ước tính trước đây; bản cho admin:
+[Quy tắc mở API](<../docs/Quy tắc mở API - đồng bộ hay bất đồng bộ.md>)):
 
-| Tổng dữ liệu client cần | Cách trả |
-|---|---|
-| ≤ 25 MB | Một trang |
-| 25–250 MB (≤ 10 trang), và mỗi trang StarRocks chạy dưới ~2 s | Kéo trang bằng cursor |
-| > 250 MB, **hoặc** mỗi trang StarRocks chạy lâu, **hoặc** query vượt 10 s | Xuất file: trả `202` kèm mã job, client hỏi trạng thái rồi tải file qua link |
-
-Con số 250 MB là ước tính: 10 trang × khoảng 1,3 s, tức khoảng 15–20 s kéo liên tục cho một client.
+| Tổng dữ liệu client cần | Cách trả | Cơ sở |
+|---|---|---|
+| ≤ 25 MB (1 trang) | Đồng bộ | Hòa hoặc thắng xuất file ở mọi phép đo một trang |
+| 25–75 MB (2–3 trang) | Xuất file nếu mỗi trang StarRocks chạy ≥ 0,5 s hoặc dòng ≤ 200 byte; còn lại đồng bộ | Phí cố định của một job là 0,5 s (E6a) |
+| > 75 MB (từ 4 trang) | Xuất file | Hòa ở 3 trang (50 cột), nhanh hơn 3–5 lần ở 6 trang (5 cột) |
 
 **Thứ tự làm đề xuất:**
 1. Thêm endpoint xuất file riêng, ví dụ `POST /v1/<api>/export`.
@@ -628,6 +632,69 @@ rảnh: p50 36 ms, p95 47 ms:
 - Nếu cần 8 request lớn cùng lúc ổn định hơn: sửa hàng đợi như ở phụ lục, hoặc chạy 2 process mỗi pod.
 
 ---
+
+## 12. Dựng response theo từng lô (25/12)
+
+**Thay đổi:** trước đây runtime nhận hết dòng của trang rồi mới dựng JSON, và nối các mảnh thành một bản nữa. Giờ mỗi lô
+1 000 dòng được dựng ngay khi nhận rồi bỏ; các mảnh JSON gửi lần lượt, không nối. Chỉ gửi khi cả trang đã xong, nên lỗi
+giữa chừng vẫn trả đúng mã lỗi.
+
+Các số dưới đây đo code cũ và code mới liền nhau, cùng máy, pod 1 CPU / 1 GB, StarRocks tạm chỉ chứa dữ liệu bench.
+
+**Một request** (tắt ngân sách và trần trang; RAM tăng thêm = RAM đỉnh trừ 89 MB nền; trung vị 3 lần):
+
+| Request | JSON | RAM tăng thêm: cũ → mới | Gấp mấy lần JSON | Thời gian: cũ → mới |
+|---|---|---|---|---|
+| 5 cột, 100 000 dòng | 7 MB | 34 → 8 MB | 5,0 → 1,0 | 0,70 → 0,68 s |
+| 5 cột, 1 triệu dòng | 70 MB | 325 → 70 MB | 4,6 → 1,0 | 6,2 → 5,4 s |
+| 50 cột, 10 000 dòng | 13 MB | 68 → 21 MB | 5,1 → 1,6 | 0,61 → 0,58 s |
+| **50 cột, 18 500 dòng** | **25 MB** | **113 → 32 MB** | **4,5 → 1,3** | 0,97 → 1,07 s |
+| 50 cột, 100 000 dòng | 135 MB | 492 → 143 MB | 3,7 → 1,1 | 4,2 → 4,0 s |
+| 50 cột, 200 000 dòng | 270 MB | 927 → 277 MB | 3,4 → 1,0 | 8,0 → 7,7 s |
+
+**Nhiều request 25 MB cùng lúc** (E4, 50 cột, 18 500 dòng, tắt ngân sách):
+
+| Số request cùng lúc | RAM đỉnh của pod: cũ → mới | Dòng/s: cũ → mới | Lỗi `503 BUSY`: cũ → mới |
+|---|---|---|---|
+| 4 | 409 → 143 MB | 16 800 → 17 300 | 0 → 0 |
+| 8 | 683 → 172 MB | 14 200 → 14 400 | 0 → 0 |
+| 12 | 911 → 226 MB | 15 400 → 13 700 | 6/36 → 7/36 |
+
+**Tải hỗn hợp** (E5, bật ngân sách, 2 lượt): RAM đỉnh 545 và 575 MB → 162 và 149 MB. Tổng tốc độ 21 500 và 24 600 →
+26 300 và 27 400 dòng/s. Request nhỏ: trung vị 36–37 → 33 ms; chậm nhất dao động mạnh ở cả hai bản (0,4–5,0 s và
+1,3–1,9 s), nên không kết luận được từ số này.
+
+**Cách đọc:**
+- **RAM gần bằng dung lượng JSON.** Điểm nghẽn giờ là CPU và 8 kết nối StarRocks, không còn là RAM.
+- **Kết nối StarRocks bị giữ thêm thời gian dựng JSON.** Ở 12 request cùng lúc, số lỗi `503 BUSY` gần như không đổi, tốc
+  độ thấp hơn khoảng 11% (đo một lần, nằm trong mức dao động thường thấy ở tải này).
+- **Trần 25 MB tính theo byte thật.** Trang chạm trần thì dừng ở cuối lô, kể cả khi API mới chưa có số đo byte/dòng.
+- **Ngân sách 130 MB giờ dư nhiều** (tính với hệ số 5), còn thu nhỏ trang khi chưa cần. Đo mức cao hơn ở dưới.
+
+**Ngân sách tính tới khi gửi xong.** Trước đây ngân sách được trả lại ngay khi dựng xong, nên JSON đang chờ client tải không
+được tính. Giờ mảnh nào gửi xong mới trả phần của mảnh đó. Client không nhận nổi một mảnh (~1 MB) trong 60 s
+(`RESPONSE_SEND_TIMEOUT_SEC`) thì bị ngắt. Đo bằng [slow_clients.py](slow_clients.py): 20 client lần lượt xin trang 50 MB
+rồi ngừng đọc, trần 50 MB, ngân sách 260 MB:
+
+| | Trả ngân sách khi dựng xong | Trả khi gửi xong |
+|---|---|---|
+| Kết quả | **Pod chết vì hết RAM** ở client cuối | Cả 20 client đều có trang; từ client thứ 6 trang bị thu nhỏ |
+| RAM đỉnh | vượt 1 GB | 413 MB |
+
+**Chọn ngân sách và trần** (E5, trả ngân sách khi gửi xong, 2 lượt mỗi mức):
+
+| Ngân sách / trần trang | Dòng/s | RAM đỉnh | Lần nhận `503 OVERLOADED` rồi thử lại | Request nhỏ lỗi `503 BUSY` |
+|---|---|---|---|---|
+| 130 / 25 MB (mặc định) | 23 500; 25 400 | 179; 176 MB | 32; 38 | 0; 0 |
+| 260 / 25 MB | 27 500; 26 700 | 189; 191 MB | 0; 0 | 1; 1 |
+| 260 / 50 MB | 29 400; 27 400 | 203; 196 MB | 21; 21 | 0; 0 |
+
+Ngân sách rộng hơn thì điểm nghẽn chuyển sang 8 kết nối StarRocks: 8 client lớn cùng chạy, request nhỏ có lúc chờ quá 5 s.
+
+**Kiểm đúng output:** golden 16/16 giống từng byte ở cả hai giao thức; thêm 44 trang nhiều lô (JSON, CSV, biên lô 999–2 001
+dòng, trang cuối, trang rỗng) giống bản cũ; `null_check.py` đúng hết.
+
+Số liệu thô: `bench/results/batch-render/{old,new}/`.
 
 ## Phụ lục: chi tiết kỹ thuật
 

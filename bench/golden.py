@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from run import get  # noqa: E402
 
 GOLDEN = Path(__file__).parent / "results" / f"golden-{sys.argv[2] if len(sys.argv) > 2 else 'prepared'}.json"
-KEEP = ("content-type", "x-row-count", "x-has-more", "x-next-cursor")
+KEEP = ("content-type", "x-row-count")
 
 
 def cases() -> dict:
@@ -33,9 +33,8 @@ def cases() -> dict:
         call("reorder_p1", "/v1/bench/reorder?limit=3", csv)
         call("nulls", "/v1/bench/nulls?limit=10", csv)
     for api, n in (("types", 2), ("reorder", 3)):
-        cur = json.loads(out[f"{api}_p1"]["body"])["next_cursor"]
-        call(f"{api}_p2", f"/v1/bench/{api}?limit={n}&cursor={cur}")
-        call(f"{api}_p2", f"/v1/bench/{api}?limit={n}&cursor={cur}", True)
+        call(f"{api}_p2", f"/v1/bench/{api}?limit={n}&after={n}")
+        call(f"{api}_p2", f"/v1/bench/{api}?limit={n}&after={n}", True)
     return out
 
 

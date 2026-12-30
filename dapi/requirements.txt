@@ -6,7 +6,7 @@ mysql-connector-python==9.7.0   # >= 9.1: plugin authentication_openid_connect_c
 # Chỉ dùng phần connection pool (QueuePool) cho StarRocks; 2.0.58 là bản có trong danh mục thư viện của DATALAKE
 SQLAlchemy==2.0.58
 redis==5.2.1
-# Data API Platform (profile dapi): xác thực JWT, control plane
+# Data API (profile dapi): xác thực JWT, control plane
 PyJWT[crypto]==2.10.1
 httpx==0.28.1
 psycopg[binary,pool]==3.2.13
@@ -14,3 +14,5 @@ psycopg[binary,pool]==3.2.13
 sqlglot==30.21.0
 # Profile ranger: đồng bộ user/nhóm LDAP sang Ranger (thay ranger-usersync ở PoC)
 ldap3==2.9.1
+# Số đo cho Prometheus (app/metrics.py); bản có trong danh mục thư viện của DATALAKE
+prometheus-client==0.24.1

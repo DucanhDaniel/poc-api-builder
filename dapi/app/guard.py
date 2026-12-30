@@ -10,6 +10,7 @@ Mỗi request tới một API đã đăng đi qua các bước, theo thứ tự,
      hồi / đổi quyền có hiệu lực ngay, không chờ token hết hạn.
   3. Tốc độ gọi của người dùng trên API này (rpm + burst, GCRA trong một Lua script nguyên tử). Request bị từ chối
      không trừ hạn mức.
+     Cùng lúc đó: số request đang xử lý của người dùng (mọi API, mọi pod cộng lại) không quá CALLER_MAX_CONCURRENCY.
   4. Data API chạy SQL bằng tài khoản dapi_runner + EXECUTE AS <người dùng> (StarRocks/Ranger kiểm quyền SELECT của
      chính người đó). Sau khi trả lời: nhả slot, ghi một dòng usage vào Redis Stream (không ghi header, không ghi token).
 
@@ -23,7 +24,6 @@ import ipaddress
 import json
 import logging
 import os
-import re
 import time
 import uuid
 from typing import Any, Callable, Optional
@@ -31,6 +31,8 @@ from typing import Any, Callable, Optional
 import httpx
 import jwt
 import redis.asyncio as aioredis
+
+from app import metrics
 
 log = logging.getLogger("data_api.guard")
 
@@ -47,6 +49,9 @@ _proxy_ips: set = set()
 _proxy_resolved_at = 0.0
 POLICY_STALE_SEC = float(os.getenv("POLICY_STALE_SEC", "30"))   # Redis lỗi: dùng chính sách đã đọc trong 30s
 QUOTA_UTC_OFFSET = dt.timedelta(hours=float(os.getenv("QUOTA_UTC_OFFSET_HOURS", "7")))  # quota ngày theo giờ VN
+# Số request đang xử lý cùng lúc của một người gọi, cộng mọi pod (0 = không giới hạn). Để một người không chiếm hết kết
+# nối StarRocks (pool chung của mỗi process, main.StarRocks) và luồng xử lý của người khác.
+CALLER_MAX_CONCURRENCY = int(os.getenv("CALLER_MAX_CONCURRENCY", "8"))
 USAGE_STREAM = "dapi:usage"
 USAGE_MAXLEN = int(os.getenv("USAGE_STREAM_MAXLEN", "500000"))
 CLOCK_LEEWAY_SEC = 30
@@ -214,7 +219,7 @@ def usage_header(g: dict, res: list) -> str:
 
 
 class Ticket:
-    __slots__ = ("user", "client_id", "api", "rid", "conc_key", "grant_conc_key", "headers", "ip", "started")
+    __slots__ = ("user", "client_id", "api", "rid", "conc_key", "slot", "headers", "ip", "started")
 
     def __init__(self, **kw: Any) -> None:
         for k in self.__slots__:
@@ -298,24 +303,31 @@ class Guard:
     async def _rate(self, ticket: Ticket, p: dict, g: dict, api: str, timeout_sec: int) -> Ticket:
         day, ttl = _quota_day()
         u = p["u"]
-        hold_ms = (timeout_sec + 5) * 1000
+        hold_ms = (timeout_sec + 5) * 1000      # pod chết giữa chừng: chỗ tự trống sau chừng này
+        slot = uuid.uuid4().hex                 # không dùng X-Request-Id: bên gọi gửi trùng id thì đếm thiếu
         try:
-            # Script hai tầng dùng lại từ bản theo hệ thống: tầng chung (người dùng) chỉ đếm số request hôm nay,
-            # tầng riêng (người dùng trên API này) giữ tốc độ đã duyệt.
+            # Script hai tầng dùng lại từ bản theo hệ thống: tầng chung (người dùng) giữ số request đang xử lý và đếm số
+            # request hôm nay, tầng riêng (người dùng trên API này) giữ tốc độ đã duyệt.
             res = await self.admit_script(
                 keys=[f"dapi:rl:u:{u}", f"dapi:q:u:{u}:{day}", f"dapi:conc:u:{u}", f"dapi:aconc:{api}",
                       f"dapi:rl:u:{u}:{api}", f"dapi:q:u:{u}:{api}:{day}", f"dapi:conc:u:{u}:{api}"],
-                args=[0, 1, 0, 0, ticket.rid, hold_ms, ttl, 0, g.get("rpm", 0), g.get("burst", 1), 0, 0])
+                args=[0, 1, CALLER_MAX_CONCURRENCY, 0, slot, hold_ms, ttl, 0, g.get("rpm", 0), g.get("burst", 1), 0, 0])
         except aioredis.RedisError as e:
             # Không kiểm được tốc độ: vẫn phục vụ (quyền đã qua). Trần tài nguyên vẫn do StarRocks giữ.
             log.warning("Redis lỗi khi kiểm hạn mức của %s: %s", u, e)
             return ticket
         code, remaining, x = res[:3]
+        if code == 3:
+            raise _attach(Deny(429, "TOO_MANY_CONCURRENT",
+                               f"You already have {CALLER_MAX_CONCURRENCY} requests in progress",
+                               "Wait for one of them to finish, then retry", {"Retry-After": "1"}), ticket)
         if code != 0:
             raise _attach(Deny(429, "RATE_LIMITED", f"Rate limit of {g['rpm']} requests per minute on {api} exceeded",
                                "Slow down and retry after Retry-After seconds",
                                {"Retry-After": str(max(1, -(-int(x) // 1000))),
                                 "RateLimit-Limit": str(g["rpm"]), "RateLimit-Remaining": "0"}), ticket)
+        if CALLER_MAX_CONCURRENCY > 0:
+            ticket.conc_key, ticket.slot = f"dapi:conc:u:{u}", slot
         if g.get("rpm"):
             ticket.headers += [(b"ratelimit-limit", str(g["rpm"]).encode()),
                                (b"ratelimit-remaining", str(max(0, int(remaining))).encode())]
@@ -323,18 +335,30 @@ class Guard:
             ticket.headers.append((b"x-dapi-usage", usage_header(g, res).encode()))
         return ticket
 
+    async def release(self, ticket: Ticket) -> None:
+        """Trả chỗ trong số request đang xử lý của người gọi. Redis lỗi: chỗ tự trống khi hết hạn giữ."""
+        if ticket.conc_key:
+            key, ticket.conc_key = ticket.conc_key, None
+            try:
+                await self.redis.zrem(key, ticket.slot)
+            except aioredis.RedisError as e:
+                log.warning("Không trả được chỗ của %s: %s", ticket.user, e)
+
     async def finish(self, ticket: Ticket, status: int, code: str = "", cache: str = "", rows: str = "",
-                     db_ms: str = "") -> None:
+                     size: int = 0, steps: Optional[dict[str, float]] = None,
+                     export: bool = False) -> None:
+        """steps: ms từng bước (metrics.STEPS). Ghi vào usage từng lần gọi, cộng dồn vào số đo Prometheus."""
         ms = (time.perf_counter() - ticket.started) * 1000
+        steps = steps or {}
+        metrics.observe_request(ticket.api or "", status, code, ms, steps, int(rows or 0), size, export)
         event = {"ts": f"{time.time():.3f}", "rid": ticket.rid or "", "user": ticket.user or "",
                  "cid": ticket.client_id or "", "api": ticket.api or "", "st": str(status), "code": code,
-                 "ms": f"{ms:.1f}", "ip": ticket.ip or "", "cache": cache, "rows": rows, "db_ms": db_ms}
+                 "ms": f"{ms:.1f}", "ip": ticket.ip or "", "cache": cache, "rows": rows, "bytes": str(size),
+                 **{f"{k}_ms": f"{v:.1f}" for k, v in steps.items()}}
         try:
             pipe = self.redis.pipeline(transaction=False)
             if ticket.conc_key:
-                pipe.zrem(ticket.conc_key, ticket.rid)
-            if ticket.grant_conc_key:
-                pipe.zrem(ticket.grant_conc_key, ticket.rid)
+                pipe.zrem(ticket.conc_key, ticket.slot)
             pipe.xadd(USAGE_STREAM, event, maxlen=USAGE_MAXLEN, approximate=True)
             await pipe.execute()
         except aioredis.RedisError as e:
@@ -400,7 +424,6 @@ def ip_allowed(ip: str, cidrs: list[str]) -> bool:
 # --------------------------------------------------------------------------- ASGI middleware
 
 
-_DB_TIMING = re.compile(r"\bdb;dur=([\d.]+)")
 # Kết quả xuất file (app/export.py): chỉ xác thực ở đây; handler kiểm job thuộc người gọi và người đó còn được gọi
 # đúng API của job từ IP này. Không tính vào hạn mức gọi API, không ghi usage.
 JOBS_PREFIX = "/jobs/"
@@ -430,13 +453,13 @@ class GuardMiddleware:
             await _deny(send, d)
             t = getattr(d, "ticket", None)
             if t is not None:
-                t.conc_key = t.grant_conc_key = None
                 await self.guard.finish(t, d.status, d.code)
             return
 
         # Data API chạy SQL bằng EXECUTE AS đúng người dùng này (STARROCKS_IMPERSONATE)
         scope.setdefault("state", {})["dapi_user"] = ticket.user
-        state = {"status": 500, "cache": "", "code": "", "rows": "", "db_ms": ""}
+        state = {"status": 500, "cache": "", "code": "", "rows": "", "size": 0, "steps": {}, "sent_from": 0.0,
+                 "export": False}
 
         async def send_wrapper(message: dict) -> None:
             if message["type"] == "http.response.start":
@@ -450,18 +473,30 @@ class GuardMiddleware:
                         state["code"] = v.decode()
                     elif k == b"x-row-count":
                         state["rows"] = v.decode()
-                    elif k == b"server-timing" and (m := _DB_TIMING.search(v.decode())):
-                        state["db_ms"] = m.group(1)
+                    elif k == b"x-job-id":
+                        state["export"] = True
+                    elif k == b"server-timing":
+                        state["steps"] = metrics.steps_of(v.decode())
+                state["sent_from"] = time.perf_counter()
                 total = (time.perf_counter() - ticket.started) * 1000
                 message = {**message, "headers": hdrs + ticket.headers + [
                     (b"x-request-id", ticket.rid.encode()), (b"server-timing", f"total;dur={total:.1f}".encode())]}
+            if message["type"] == "http.response.body" and not message.get("more_body"):
+                # Trước mảnh cuối: client nhận đủ rồi gửi ngay request kế tiếp thì chỗ đã trống
+                await self.guard.release(ticket)
             await send(message)
+            if message["type"] == "http.response.body":   # đếm sau khi gửi: client ngắt giữa chừng thì không tính phần đó
+                state["size"] += len(message.get("body", b""))
 
+        metrics.IN_PROGRESS.inc()
         try:
             await self.app(scope, receive, send_wrapper)
         finally:
+            metrics.IN_PROGRESS.dec()
+            if state["sent_from"]:
+                state["steps"]["send"] = (time.perf_counter() - state["sent_from"]) * 1000
             await self.guard.finish(ticket, state["status"], state["code"], state["cache"], state["rows"],
-                                    state["db_ms"])
+                                    state["size"], state["steps"], state["export"])
 
     async def _jobs(self, scope: dict, receive: Callable, send: Callable) -> None:
         try:

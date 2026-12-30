@@ -6,7 +6,7 @@ Bản rút gọn. Nguồn và chi tiết ở [bản đầy đủ](API%20serving%
 
 - **Đúng là chưa có sản phẩm nào làm trọn.** Không sản phẩm nào vừa tự host được, vừa chạy trên StarRocks/Iceberg, vừa gom đủ: quản lý consumer, quota theo request **và** theo dữ liệu, bảo mật dòng-cột theo consumer, audit, và export lớn bất đồng bộ.
 - **Nhưng từng thành phần thì đã có**: StarRocks, Keycloak, OpenMetadata, Kong/APISIX. Chỗ trống là **các mạch nối giữa chúng**.
-- Hệ quả: dùng lại các thành phần, tự viết **một lớp mỏng** lo phần nối. Data API Platform (FastAPI) đang đi đúng hướng này.
+- Hệ quả: dùng lại các thành phần, tự viết **một lớp mỏng** lo phần nối. Data API (FastAPI) đang đi đúng hướng này.
 
 ## Ứng viên gần nhất và chỗ hụt
 

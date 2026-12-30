@@ -1,6 +1,6 @@
-# Data API Platform (DAPI): tính năng hiện tại
+# Data API (DAPI): tính năng hiện tại
 
-Cập nhật 11/12/2026. Mọi thứ dưới đây đã chạy thật trên stack PoC (Docker Compose: StarRocks 3.4.8 + Iceberg trên HDFS, Keycloak 26 + OpenLDAP, 1 triệu dòng CDR mẫu). Chi tiết cách chạy và số đo nằm ở [README, mục Data API Platform](../README.md#data-api-platform-profile-dap-sản-phẩm-fastapi-thay-fusio).
+Cập nhật 11/12/2026. Mọi thứ dưới đây đã chạy thật trên stack PoC (Docker Compose: StarRocks 3.4.8 + Iceberg trên HDFS, Keycloak 26 + OpenLDAP, 1 triệu dòng CDR mẫu). Chi tiết cách chạy và số đo nằm ở [README, mục Data API](../../README.md#data-api-profile-dapi-sản-phẩm-fastapi-thay-fusio).
 
 ## Tóm tắt
 
@@ -38,9 +38,9 @@ DE / quản trị ──► dap-portal (SSO) ──► Postgres: API + phiên b�
 ## 2. Hợp đồng API cho bên gọi
 
 - Tham số có kiểu (`str/int/float/decimal/bool/date/datetime`) và ràng buộc (`ge`, `le`, `max_length`, bắt buộc). Tham số lạ bị trả 400.
-- Mỗi API có số dòng mặc định và số dòng tối đa (`max_limit`); framework tự thêm `LIMIT`, người soạn không viết.
+- Trả cả kết quả trong một response, tối đa 25 MB; quá thì 422 `RESULT_TOO_LARGE`, không cắt bớt. Kết quả lớn: xuất file.
 - Khoảng ngày tối đa (`max_date_range_days`): vượt thì trả 400 kèm hướng dẫn chia nhỏ.
-- Phân trang keyset (`next_cursor`, `has_more`), không dùng OFFSET.
+- Không phân trang ở framework: người soạn đặt tham số trong SQL (`id > :after_id`, `LIMIT :page_size`).
 - Xuất CSV khi gửi `Accept: text/csv`.
 - Cache Redis theo từng API (`cache_ttl_sec`), header `X-Cache`.
 - OpenAPI tự sinh, đúng kiểu, đủ mã lỗi 400/401/403/422/429/500/503/504. Mỗi hệ thống nhận bản OpenAPI chỉ gồm các API được cấp.
@@ -81,7 +81,7 @@ Trần là một núm vặn: siết càng chặt thì API nhẹ càng giữ đư
 ## 5. Vòng đời API
 
 - Mọi phiên bản đều lưu lại, có so sánh khác biệt giữa hai bản và quay về bản cũ.
-- **Phát hiện thay đổi làm vỡ:** đổi path, bỏ/đổi kiểu cột, bỏ tham số, thêm tham số bắt buộc, giảm `max_limit`, siết khoảng ngày, đổi phân trang, siết trần tài nguyên. Phải tick xác nhận mới đăng được, và có ghi vào nhật ký.
+- **Phát hiện thay đổi làm vỡ:** đổi path, bỏ/đổi kiểu cột, bỏ tham số, thêm tham số bắt buộc, siết khoảng ngày, siết trần tài nguyên. Phải tick xác nhận mới đăng được, và có ghi vào nhật ký.
 - Ngừng hỗ trợ: mọi phản hồi có header `Deprecation` và `Sunset` (RFC 8594).
 - Gỡ API: xóa file, cắt quyền mọi hệ thống, giải phóng tên/path.
 - Kiểm sức khỏe định kỳ (10 phút) bằng test mẫu, và chạy được bằng tay.
